@@ -1,0 +1,1092 @@
+"""
+main.py - Voice-to-Excel offline filler
+
+Hold a hotkey, speak a column keyword followed by a number, release.
+The value gets written into the current row of your Excel file.
+
+Say "next row" to advance, "undo" to clear the last value you set.
+
+Columns flagged as "ID columns" (e.g. a serial number or a date) work
+differently: saying that keyword + a value looks up the matching row
+(by serial number match, or by date match) and switches to editing that
+row instead of the current sequential row. If no row matches, you'll be
+asked whether to create a new one.
+
+Run:  python main.py
+"""
+
+import json
+import os
+import sys
+import queue
+import re
+import threading
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, simpledialog
+import tkinter.font as tkfont
+
+import i18n
+from i18n import t
+from excel_manager import ExcelManager
+from keyword_matcher import (
+    build_alias_map, split_into_segments, detect_command, find_matches,
+    COMMAND_NEXT_ROW, COMMAND_UNDO,
+)
+from number_parser import parse_number
+from identifier_parser import parse_identifier, parse_date
+from text_parser import parse_text_value
+from expected_values import match_expected_value
+from recorder import PushToTalkRecorder
+from transcriber import Transcriber
+import presets
+
+try:
+    import sv_ttk
+    SV_TTK_AVAILABLE = True
+except ImportError:
+    SV_TTK_AVAILABLE = False
+from audio_file_loader import load_audio_file, SUPPORTED_EXTENSIONS
+from audio_segmenter import segment_recording
+
+DEFAULT_HOTKEY = "`"
+DEFAULT_MODEL_SIZE = "medium"
+DEFAULT_LANGUAGE = "ja"  # speech-recognition language (separate from GUI language)
+JP_FONT = ("Yu Gothic UI", 11)
+
+# Extra font enlargement applied on top of any DPI scaling. Bump this if the
+# GUI text still looks too small (or lower it if it's too big).
+FONT_SCALE = 1.35
+
+APP_SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_settings.json")
+
+
+def load_app_settings():
+    if os.path.exists(APP_SETTINGS_PATH):
+        try:
+            with open(APP_SETTINGS_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (json.JSONDecodeError, OSError):
+            pass
+    return {}
+
+
+def save_app_settings(settings):
+    try:
+        with open(APP_SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2)
+    except OSError:
+        pass
+
+
+def config_path_for(xlsx_path):
+    return xlsx_path + ".voice_config.json"
+
+
+_UNIT_SUFFIX_RE = re.compile(r"[（(][^）)]*[）)]\s*$")
+
+
+def _default_alias(header):
+    """Default spoken keyword for a column with no saved config: the header
+    text with any trailing unit annotation like "(Ω)" or "（℃）" stripped,
+    so "巻線抵抗(Ω)" defaults to the keyword "巻線抵抗" instead of the
+    literal lowercased "巻線抵抗(ω)"."""
+    stripped = _UNIT_SUFFIX_RE.sub("", header).strip()
+    return (stripped or header).lower()
+
+
+def load_config(xlsx_path, headers):
+    path = config_path_for(xlsx_path)
+    found_config = os.path.exists(path)
+    if found_config:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        aliases = data.get("aliases", {})
+        hotkey = data.get("hotkey", DEFAULT_HOTKEY)
+        key_columns = data.get("key_columns", [])
+        text_columns = data.get("text_columns", [])
+        expected_values = data.get("expected_values", {})
+        expected_ranges = data.get("expected_ranges", {})
+    else:
+        aliases = {}
+        hotkey = DEFAULT_HOTKEY
+        key_columns = []
+        text_columns = []
+        expected_values = {}
+        expected_ranges = {}
+
+    for h in headers:
+        if h not in aliases or not aliases[h]:
+            aliases[h] = [_default_alias(h)]
+    return aliases, hotkey, key_columns, text_columns, expected_values, expected_ranges, found_config
+
+
+def save_config(xlsx_path, aliases, hotkey, key_columns, text_columns, expected_values, expected_ranges):
+    path = config_path_for(xlsx_path)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({
+            "aliases": aliases, "hotkey": hotkey,
+            "key_columns": key_columns, "text_columns": text_columns,
+            "expected_values": expected_values, "expected_ranges": expected_ranges,
+        }, f, indent=2)
+
+
+class App:
+    def __init__(self, root, ui_scale=1.0):
+        self.root = root
+        self.ui_scale = max(ui_scale, 1.0)
+        # Overall font enlargement: DPI scale (already applied to point sizes by
+        # Tk) times an explicit boost so text is comfortably readable even at
+        # 100% display scaling. self.jp_font / self.font() derive from this.
+        self.font_scale = FONT_SCALE
+        self.jp_font = (JP_FONT[0], max(1, round(JP_FONT[1] * self.font_scale)))
+        # Pixel geometry (window/dialog sizes) must grow with BOTH the DPI scale
+        # and the font boost, otherwise the enlarged text overflows the windows.
+        self.geom_scale = self.ui_scale * self.font_scale
+
+        settings = load_app_settings()
+        i18n.set_language(settings.get("ui_language", "en"))
+        self.speech_settings = {
+            "model_size": settings.get("model_size", DEFAULT_MODEL_SIZE),
+            "clean_audio": settings.get("clean_audio", True),
+            "vad_enabled": settings.get("vad_enabled", True),
+        }
+
+        self.excel = None
+        self.aliases = {}
+        self.expected_values = {}
+        self.expected_ranges = {}
+        self.alias_map = {}
+        self.hotkey = DEFAULT_HOTKEY
+        self.recorder = None
+        self.transcriber = None
+        self.event_queue = queue.Queue()
+        self.current_status_key = "idle"
+        self.current_status_kwargs = {}
+
+        w, h = int(980 * self.geom_scale), int(720 * self.geom_scale)
+        self.root.geometry(f"{w}x{h}")
+        if SV_TTK_AVAILABLE:
+            sv_ttk.set_theme("light")
+        self._bump_named_fonts()
+        self._bump_ttk_fonts()
+        self._build_ui()
+        self._apply_ui_language()
+        self.root.after(100, self._poll_queue)
+
+        self._set_status("model_loading")
+        threading.Thread(target=self._load_model, daemon=True).start()
+
+    # ---------------- UI ----------------
+
+    def font(self, family, size, *rest):
+        """Build a font tuple with `size` scaled by the global font boost."""
+        return (family, max(1, round(size * self.font_scale)), *rest)
+
+    def _bump_named_fonts(self):
+        """Enlarge Tk's built-in named fonts so every widget that doesn't set
+        an explicit font (buttons, labels, checkboxes, entries, dialog text,
+        menus) grows proportionally."""
+        named = (
+            "TkDefaultFont", "TkTextFont", "TkFixedFont", "TkMenuFont",
+            "TkHeadingFont", "TkCaptionFont", "TkSmallCaptionFont",
+            "TkIconFont", "TkTooltipFont",
+        )
+        for name in named:
+            try:
+                f = tkfont.nametofont(name)
+            except tk.TclError:
+                continue
+            size = f.cget("size")
+            if not size:
+                continue
+            # Tk sizes: positive = points, negative = pixels; preserve the sign.
+            scaled = max(1, round(abs(size) * self.font_scale))
+            f.configure(size=scaled if size > 0 else -scaled)
+
+    def _bump_ttk_fonts(self):
+        """Themed ttk widgets (sv_ttk buttons, labels, section titles, entries,
+        checkboxes, combobox) take their font from the ttk style system, not the
+        Tk named fonts, so they must be enlarged separately."""
+        style = ttk.Style()
+        # "." is the root style every ttk widget inherits from.
+        style.configure(".", font=self.jp_font)
+        for s in (
+            "TButton", "Accent.TButton", "TLabel", "TLabelframe.Label",
+            "TCheckbutton", "TRadiobutton", "TEntry", "TCombobox",
+            "TMenubutton", "TNotebook.Tab", "TSpinbox",
+        ):
+            try:
+                style.configure(s, font=self.jp_font)
+            except tk.TclError:
+                pass
+        # Combobox drop-down list is a classic Tk Listbox, styled via options.
+        self.root.option_add("*TCombobox*Listbox.font", self.jp_font)
+
+    def _build_ui(self):
+        top = ttk.Frame(self.root, padding=(14, 12, 14, 6))
+        top.pack(fill="x")
+
+        self.btn_open = ttk.Button(top, command=self._open_file, style="Accent.TButton")
+        self.btn_open.pack(side="left")
+        self.btn_configure = ttk.Button(top, command=self._configure_keywords)
+        self.btn_configure.pack(side="left", padx=(8, 0))
+        self.btn_hotkey = ttk.Button(top, command=self._set_hotkey_dialog)
+        self.btn_hotkey.pack(side="left", padx=(8, 0))
+        self.btn_speech = ttk.Button(top, command=self._open_speech_settings)
+        self.btn_speech.pack(side="left", padx=(8, 0))
+        self.btn_import = ttk.Button(top, command=self._import_recording)
+        self.btn_import.pack(side="left", padx=(8, 0))
+
+        self.file_label = ttk.Label(top, foreground="#555555")
+        self.file_label.pack(side="left", padx=15)
+
+        lang = i18n.get_language()
+        self.lang_var = tk.StringVar(value="日本語" if lang == "ja" else "English")
+        self.lang_combo = ttk.Combobox(
+            top, textvariable=self.lang_var, values=["English", "日本語"],
+            width=10, state="readonly",
+        )
+        self.lang_combo.pack(side="right")
+        self.lang_combo.bind("<<ComboboxSelected>>", self._on_language_change)
+
+        status_frame = ttk.Frame(self.root, padding=(16, 4))
+        status_frame.pack(fill="x")
+        self.status_label = ttk.Label(status_frame, font=self.font("Segoe UI", 13, "bold"))
+        self.status_label.pack(side="left")
+        self.hotkey_label = ttk.Label(status_frame, foreground="#777777")
+        self.hotkey_label.pack(side="left", padx=(6, 0))
+
+        text_kwargs = dict(
+            wrap="word", font=self.jp_font, relief="flat", borderwidth=0,
+            highlightthickness=1, highlightbackground="#d9d9d9",
+            highlightcolor="#0067c0", background="#fafafa", padx=8, pady=6,
+        )
+
+        self.transcript_frame = ttk.LabelFrame(self.root, padding=10)
+        self.transcript_frame.pack(fill="x", padx=14, pady=(4, 6))
+        self.transcript_text = tk.Text(self.transcript_frame, height=3, **text_kwargs)
+        self.transcript_text.pack(fill="x")
+
+        self.log_frame = ttk.LabelFrame(self.root, padding=10)
+        self.log_frame.pack(fill="x", padx=14, pady=6)
+        self.log_text = tk.Text(self.log_frame, height=4, state="disabled", **text_kwargs)
+        self.log_text.pack(fill="x")
+
+        self.grid_frame = ttk.LabelFrame(self.root, padding=10)
+        self.grid_frame.pack(fill="both", expand=True, padx=14, pady=(6, 4))
+        self.grid_hint_label = ttk.Label(self.grid_frame, foreground="#888888", font=self.font("Segoe UI", 9))
+        self.grid_hint_label.pack(anchor="w", pady=(0, 6))
+        style = ttk.Style()
+        row_h = int(30 * self.ui_scale * self.font_scale)
+        style.configure("Treeview", font=self.jp_font, rowheight=row_h)
+        style.configure("Treeview.Heading", font=(self.jp_font[0], self.jp_font[1], "bold"))
+        self.tree = ttk.Treeview(self.grid_frame, show="headings")
+        self.tree.pack(fill="both", expand=True, side="left")
+        self.tree.bind("<Double-1>", self._on_tree_double_click)
+        self._tree_row_numbers = {}
+        self._active_cell_editor = None
+        scrollbar = ttk.Scrollbar(self.grid_frame, orient="vertical", command=self.tree.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=scrollbar.set)
+
+        bottom = ttk.Frame(self.root, padding=10)
+        bottom.pack(fill="x")
+        self.btn_new_row = ttk.Button(bottom, command=self._next_row)
+        self.btn_new_row.pack(side="left")
+        self.btn_undo = ttk.Button(bottom, command=self._undo)
+        self.btn_undo.pack(side="left", padx=5)
+
+    def _apply_ui_language(self):
+        self.root.title(t("app_title"))
+        self.btn_open.config(text=t("open_file"))
+        self.btn_configure.config(text=t("configure_keywords"))
+        self.btn_hotkey.config(text=t("set_hotkey"))
+        self.btn_speech.config(text=t("speech_settings"))
+        self.btn_import.config(text=t("import_recording"))
+        if not self.excel:
+            self.file_label.config(text=t("no_file"))
+        self.status_label.config(text=t(self.current_status_key, **self.current_status_kwargs))
+        self.hotkey_label.config(text=t("hold_to_talk", key=self.hotkey))
+        self.transcript_frame.config(text=t("live_transcript"))
+        self.log_frame.config(text=t("log"))
+        self.grid_frame.config(text=t("spreadsheet"))
+        self.grid_hint_label.config(text=t("grid_edit_hint"))
+        self.btn_new_row.config(text=t("new_row"))
+        self.btn_undo.config(text=t("undo_last"))
+
+    def _on_language_change(self, event=None):
+        lang = "ja" if self.lang_var.get() == "日本語" else "en"
+        i18n.set_language(lang)
+        self._apply_ui_language()
+        settings = load_app_settings()
+        settings["ui_language"] = lang
+        save_app_settings(settings)
+
+    def _set_status(self, key, **kwargs):
+        self.current_status_key = key
+        self.current_status_kwargs = kwargs
+        self.event_queue.put(("status", (key, t(key, **kwargs))))
+
+    def _log(self, text):
+        self.event_queue.put(("log", text))
+
+    # ---------------- model loading ----------------
+
+    def _load_model(self):
+        try:
+            self.transcriber = Transcriber(
+                model_size=self.speech_settings["model_size"],
+                language=DEFAULT_LANGUAGE,
+                clean_audio_enabled=self.speech_settings["clean_audio"],
+                vad_enabled=self.speech_settings["vad_enabled"],
+            )
+            self._set_status("idle")
+            self._log(t("model_loaded"))
+        except Exception as e:
+            self._set_status("idle")
+            self._log(t("model_load_error", error=str(e)))
+
+    def _open_speech_settings(self):
+        win = tk.Toplevel(self.root)
+        win.title(t("speech_settings"))
+        win.geometry(f"{int(420 * self.geom_scale)}x{int(260 * self.geom_scale)}")
+        win.resizable(False, False)
+
+        ttk.Label(win, text=t("speech_settings_instructions"), padding=10, justify="left", wraplength=int(390 * self.geom_scale)).pack(anchor="w")
+
+        row1 = ttk.Frame(win, padding=(10, 5))
+        row1.pack(fill="x")
+        ttk.Label(row1, text=t("model_size_label"), width=18).pack(side="left")
+        model_var = tk.StringVar(value=self.speech_settings["model_size"])
+        model_combo = ttk.Combobox(
+            row1, textvariable=model_var,
+            values=["tiny", "base", "small", "medium", "large-v3"],
+            width=14, state="readonly",
+        )
+        model_combo.pack(side="left")
+
+        clean_var = tk.IntVar(value=1 if self.speech_settings["clean_audio"] else 0)
+        ttk.Checkbutton(win, text=t("clean_audio_label"), variable=clean_var).pack(anchor="w", padx=10, pady=(10, 0))
+
+        vad_var = tk.IntVar(value=1 if self.speech_settings["vad_enabled"] else 0)
+        ttk.Checkbutton(win, text=t("vad_label"), variable=vad_var).pack(anchor="w", padx=10, pady=(5, 0))
+
+        def save_and_reload():
+            new_settings = {
+                "model_size": model_var.get(),
+                "clean_audio": bool(clean_var.get()),
+                "vad_enabled": bool(vad_var.get()),
+            }
+            changed = new_settings != self.speech_settings
+            self.speech_settings = new_settings
+
+            app_settings = load_app_settings()
+            app_settings.update(new_settings)
+            save_app_settings(app_settings)
+
+            win.destroy()
+            if changed:
+                self._set_status("model_loading")
+                threading.Thread(target=self._load_model, daemon=True).start()
+            self._log(t("speech_settings_saved"))
+
+        ttk.Button(win, text=t("save"), command=save_and_reload).pack(pady=15)
+
+    # ---------------- file handling ----------------
+
+    def _vocabulary_hint(self):
+        """Words to prime Whisper with, in priority order (the prompt is
+        length-capped in Transcriber.transcribe(), keeping earlier words
+        first): the user's configured keywords/aliases, their configured
+        expected values (the exact words expected-value matching needs
+        Whisper to get right), the voice command phrases, then the
+        built-in electrical-engineering glossary."""
+        words = []
+        for alias_list in self.aliases.values():
+            words.extend(alias_list)
+        for value_list in self.expected_values.values():
+            words.extend(value_list)
+        words.extend(COMMAND_NEXT_ROW)
+        words.extend(COMMAND_UNDO)
+        words.extend(presets.EE_VOCABULARY)
+        return words
+
+    def _open_file(self):
+        path = filedialog.askopenfilename(
+            title=t("open_file"),
+            filetypes=[("Excel files", "*.xlsx")],
+        )
+        if not path:
+            return
+        try:
+            self.excel = ExcelManager(path)
+        except Exception as e:
+            messagebox.showerror(t("open_file_error_title"), str(e))
+            return
+
+        if not self.excel.headers:
+            cols = simpledialog.askstring(t("ask_columns_title"), t("ask_columns_body"))
+            if cols:
+                self.excel.ensure_headers([c.strip() for c in cols.split(",") if c.strip()])
+
+        self.aliases, self.hotkey, key_columns, text_columns, self.expected_values, self.expected_ranges, found_config = load_config(
+            path, self.excel.headers.keys()
+        )
+        self.excel.key_columns = key_columns
+        self.excel.text_columns = text_columns
+        self.alias_map = build_alias_map(self.aliases)
+        self.hotkey_label.config(text=t("hold_to_talk", key=self.hotkey))
+        self.file_label.config(text=os.path.basename(path))
+
+        self._restart_recorder()
+        self._refresh_grid()
+        self._log(t("opened_file", path=path))
+        if not found_config:
+            self._log(t("no_saved_config", config_name=os.path.basename(config_path_for(path))))
+
+    def _configure_keywords(self):
+        if not self.excel:
+            messagebox.showinfo(t("no_file_msgbox_title"), t("no_file_msgbox_body"))
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title(t("configure_window_title"))
+        dlg_w = int(700 * self.geom_scale)
+        dlg_h = min(int(620 * self.geom_scale), self.root.winfo_screenheight() - 80)
+        win.geometry(f"{dlg_w}x{dlg_h}")
+        win.minsize(int(500 * self.geom_scale), int(300 * self.geom_scale))
+
+        ttk.Label(win, text=t("configure_instructions"), padding=10, justify="left").pack(anchor="w")
+
+        # Footer is created and packed to the bottom edge BEFORE the
+        # scrollable list: pack gives space in packing order, so whatever
+        # is packed last gets squeezed out when the window is too small.
+        # Packing the footer first guarantees the Save button always keeps
+        # its space and the list is what shrinks. (The button itself is
+        # added at the end, once save_and_close exists.)
+        footer = ttk.Frame(win)
+        footer.pack(side="bottom", fill="x", pady=10)
+
+        # --- scrollable column list (Save button lives outside this, in its
+        # own fixed frame below, so it's never pushed off-screen no matter
+        # how many columns there are) ---
+        list_container = ttk.Frame(win)
+        list_container.pack(fill="both", expand=True, padx=10)
+
+        canvas = tk.Canvas(list_container, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(list_container, orient="vertical", command=canvas.yview)
+        scrollable_frame = ttk.Frame(canvas)
+
+        scrollable_frame.bind(
+            "<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+        canvas_window = canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        # keep the inner frame's width matched to the visible canvas width
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(canvas_window, width=e.width))
+
+        def _on_mousewheel(event):
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        canvas.bind_all("<MouseWheel>", _on_mousewheel)
+
+        def _cleanup_mousewheel():
+            canvas.unbind_all("<MouseWheel>")
+
+        entries = {}
+        id_vars = {}
+        text_vars = {}
+        expected_entries = {}
+        range_entries = {}
+
+        for col_name in sorted(self.excel.headers, key=lambda h: self.excel.headers[h]):
+            block = ttk.Frame(scrollable_frame, relief="groove", borderwidth=1)
+            block.pack(fill="x", pady=4, padx=(0, 10))
+
+            row1 = ttk.Frame(block)
+            row1.pack(fill="x", padx=6, pady=(5, 2))
+            ttk.Label(row1, text=col_name, width=16).pack(side="left")
+            entry = ttk.Entry(row1)
+            entry.insert(0, ", ".join(self.aliases.get(col_name, [col_name.lower()])))
+            entry.pack(side="left", fill="x", expand=True, padx=5)
+            entries[col_name] = entry
+
+            id_var = tk.IntVar(value=1 if col_name in self.excel.key_columns else 0)
+            ttk.Checkbutton(row1, text=t("id_column_header"), variable=id_var).pack(side="left", padx=6)
+            id_vars[col_name] = id_var
+
+            text_var = tk.IntVar(value=1 if col_name in self.excel.text_columns else 0)
+            ttk.Checkbutton(row1, text=t("text_column_header"), variable=text_var).pack(side="left", padx=6)
+            text_vars[col_name] = text_var
+
+            row2 = ttk.Frame(block)
+            row2.pack(fill="x", padx=6, pady=(0, 2))
+            ttk.Label(row2, text=t("expected_values_label"), width=16).pack(side="left")
+            expected_entry = ttk.Entry(row2)
+            expected_entry.insert(0, ", ".join(self.expected_values.get(col_name, [])))
+            expected_entry.pack(side="left", fill="x", expand=True, padx=5)
+            expected_entries[col_name] = expected_entry
+
+            row3 = ttk.Frame(block)
+            row3.pack(fill="x", padx=6, pady=(0, 5))
+            ttk.Label(row3, text=t("expected_range_label"), width=16).pack(side="left")
+            min_val, max_val = self.expected_ranges.get(col_name, [None, None])
+            min_entry = ttk.Entry(row3, width=10)
+            if min_val is not None:
+                min_entry.insert(0, str(min_val))
+            min_entry.pack(side="left", padx=(5, 2))
+            ttk.Label(row3, text="–").pack(side="left")
+            max_entry = ttk.Entry(row3, width=10)
+            if max_val is not None:
+                max_entry.insert(0, str(max_val))
+            max_entry.pack(side="left", padx=(2, 5))
+            range_entries[col_name] = (min_entry, max_entry)
+
+        def save_and_close():
+            for col_name, entry in entries.items():
+                vals = [v.strip().lower() for v in entry.get().split(",") if v.strip()]
+                if vals:
+                    self.aliases[col_name] = vals
+            self.alias_map = build_alias_map(self.aliases)
+            self.excel.key_columns = [c for c, v in id_vars.items() if v.get() == 1]
+            self.excel.text_columns = [c for c, v in text_vars.items() if v.get() == 1]
+            for col_name, entry in expected_entries.items():
+                vals = [v.strip() for v in entry.get().split(",") if v.strip()]
+                if vals:
+                    self.expected_values[col_name] = vals
+                elif col_name in self.expected_values:
+                    del self.expected_values[col_name]
+            for col_name, (min_entry, max_entry) in range_entries.items():
+                min_text = min_entry.get().strip()
+                max_text = max_entry.get().strip()
+                try:
+                    min_val = float(min_text) if min_text else None
+                    max_val = float(max_text) if max_text else None
+                except ValueError:
+                    self._log(t("invalid_range_input", column=col_name))
+                    min_val = max_val = None
+                if min_val is not None or max_val is not None:
+                    self.expected_ranges[col_name] = [min_val, max_val]
+                elif col_name in self.expected_ranges:
+                    del self.expected_ranges[col_name]
+            save_config(
+                self.excel.filepath, self.aliases, self.hotkey,
+                self.excel.key_columns, self.excel.text_columns,
+                self.expected_values, self.expected_ranges,
+            )
+            self._log(t("keyword_config_saved"))
+            _cleanup_mousewheel()
+            win.destroy()
+
+        def on_close():
+            _cleanup_mousewheel()
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", on_close)
+
+        ttk.Button(footer, text=t("save"), command=save_and_close, style="Accent.TButton").pack()
+
+    def _set_hotkey_dialog(self):
+        new_key = simpledialog.askstring(
+            t("hotkey_dialog_title"), t("hotkey_dialog_body"), initialvalue=self.hotkey,
+        )
+        if new_key:
+            self.hotkey = new_key.strip()
+            self.hotkey_label.config(text=t("hold_to_talk", key=self.hotkey))
+            if self.excel:
+                save_config(
+                    self.excel.filepath, self.aliases, self.hotkey,
+                    self.excel.key_columns, self.excel.text_columns,
+                    self.expected_values, self.expected_ranges,
+                )
+            self._restart_recorder()
+
+    # ---------------- recording ----------------
+
+    def _restart_recorder(self):
+        if self.recorder:
+            self.recorder.stop_listening()
+        self.recorder = PushToTalkRecorder(
+            hotkey=self.hotkey,
+            on_recording_start=lambda: self._set_status("recording"),
+            on_recording_stop=self._on_audio_ready,
+        )
+        try:
+            self.recorder.start_listening()
+        except Exception as e:
+            self._log(t("hotkey_listener_error", error=str(e)))
+
+    def _on_audio_ready(self, audio):
+        self._set_status("transcribing")
+        threading.Thread(target=self._transcribe_and_apply, args=(audio,), daemon=True).start()
+
+    def _handle_transcript(self, text, log_transcript=True):
+        """
+        Given a transcribed text string, works out whether it's a voice
+        command or a set of column values. Returns ("command", cmd_str),
+        ("fields", fields_list), or None if there's nothing actionable
+        (already logged why). Shared between live push-to-talk and
+        batch recording import so both behave identically.
+        """
+        if log_transcript:
+            self.event_queue.put(("transcript", text))
+
+        if not text:
+            return None
+
+        if not self.excel:
+            self._log(t("no_excel_open"))
+            return None
+
+        command = detect_command(text)
+        if command:
+            return ("command", command)
+
+        segments = split_into_segments(text, self.alias_map)
+        if not segments:
+            self._log(t("no_keyword_heard", text=text))
+            return None
+
+        # Implicit date reference: naturally-spoken utterances often lead
+        # with a bare date ("7月18日の判定は合格でした") without saying the
+        # ID column's keyword (日付) at all. If no ID keyword was matched
+        # but the text BEFORE the first keyword parses as a date, look that
+        # date up across the configured ID columns and jump to the matching
+        # row — same effect as if the keyword had been spoken. Only an
+        # existing row is jumped to this way; creating a new row still
+        # requires the explicit keyword, since a bare date alone doesn't
+        # say which ID column it belongs in.
+        implicit_id_field = None
+        has_key_field = any(col in self.excel.key_columns for col, _v, _f in segments)
+        if not has_key_field and self.excel.key_columns:
+            matches = find_matches(text, self.alias_map)
+            preamble = text[:matches[0][0]] if matches else ""
+            date_val = parse_date(preamble) if preamble.strip() else None
+            if date_val is not None:
+                for key_col in self.excel.key_columns:
+                    row = self.excel.find_row_by_criteria([(key_col, "date", date_val)])
+                    if row is not None:
+                        implicit_id_field = (key_col, True, "date", date_val, preamble)
+                        break
+                if implicit_id_field is None:
+                    self._log(t("implicit_date_no_row", date=date_val))
+
+        # Parse each matched keyword's trailing text. ID columns are parsed
+        # as identifiers (date/number/text) for row lookup; text columns
+        # are matched against configured expected values if any are set
+        # (more robust than generic cleanup — real speech has far more
+        # filler patterns than a fixed strip-list can cover), falling back
+        # to generic cleanup otherwise; everything else is a number.
+        fields = [implicit_id_field] if implicit_id_field else []
+        for column, value_text, was_fuzzy in segments:
+            if was_fuzzy:
+                self._log(t("fuzzy_match_used", column=column))
+            if column in self.excel.key_columns:
+                kind, val = parse_identifier(value_text)
+                fields.append((column, True, kind, val, value_text))
+            elif column in self.excel.text_columns:
+                expected = self.expected_values.get(column)
+                val = match_expected_value(value_text, expected) if expected else None
+                if val is None:
+                    val = parse_text_value(value_text)
+                    if expected and val:
+                        self._log(t("no_expected_match", column=column, text=val))
+                fields.append((column, False, "text", val, value_text))
+            else:
+                val = parse_number(value_text)
+                if val is not None:
+                    self._check_range(column, val)
+                fields.append((column, False, "number", val, value_text))
+
+        return ("fields", fields)
+
+    def _check_range(self, column, val):
+        """Logs a warning if val falls outside the configured expected
+        range for column. Never blocks — the value is still stored, this
+        is purely informational so mistakes are easy to spot in the log."""
+        range_bounds = self.expected_ranges.get(column)
+        if not range_bounds:
+            return
+        lo, hi = range_bounds
+        if (lo is not None and val < lo) or (hi is not None and val > hi):
+            self._log(t(
+                "value_out_of_range", column=column, value=val,
+                lo=lo if lo is not None else "-∞", hi=hi if hi is not None else "∞",
+            ))
+
+    def _transcribe_and_apply(self, audio):
+        if self.transcriber is None:
+            self._log(t("model_not_loaded"))
+            self._set_status("idle")
+            return
+        if len(audio) < 1600:  # less than ~0.1s, probably an accidental tap
+            self._set_status("idle")
+            return
+
+        try:
+            text = self.transcriber.transcribe(audio, vocabulary_hint=self._vocabulary_hint())
+        except Exception as e:
+            self._log(t("transcription_error", error=str(e)))
+            self._set_status("idle")
+            return
+
+        result = self._handle_transcript(text)
+        if result:
+            kind, payload = result
+            if kind == "command":
+                self.event_queue.put(("command", payload))
+            elif kind == "fields":
+                self.event_queue.put(("apply_fields", payload))
+
+        self._set_status("idle")
+
+    # ---------------- importing a pre-recorded session ----------------
+
+    def _import_recording(self):
+        if not self.excel:
+            messagebox.showinfo(t("no_file_msgbox_title"), t("no_file_msgbox_body"))
+            return
+        if self.transcriber is None:
+            messagebox.showinfo(t("speech_settings"), t("model_not_loaded"))
+            return
+
+        path = filedialog.askopenfilename(
+            title=t("import_recording"),
+            filetypes=[("Audio files", "*.wav *.mp3 *.m4a"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in SUPPORTED_EXTENSIONS:
+            messagebox.showerror(t("import_error_title"), t("import_unsupported_format", ext=ext))
+            return
+
+        threading.Thread(target=self._import_worker, args=(path,), daemon=True).start()
+
+    def _import_worker(self, path):
+        self._set_status("importing_loading")
+        self._log(t("import_started", path=os.path.basename(path)))
+
+        try:
+            audio = load_audio_file(path)
+        except RuntimeError as e:
+            self._log(t("import_load_error", error=str(e)))
+            self._set_status("idle")
+            return
+
+        segments = segment_recording(audio)
+        if not segments:
+            self._log(t("import_no_speech"))
+            self._set_status("idle")
+            return
+
+        total = len(segments)
+        self._log(t("import_segments_found", count=total))
+
+        applied = 0
+        skipped = 0
+
+        for i, (start, end, chunk) in enumerate(segments):
+            self._set_status("importing_progress", current=i + 1, total=total)
+            try:
+                text = self.transcriber.transcribe(chunk, vocabulary_hint=self._vocabulary_hint())
+            except Exception as e:
+                self._log(t("import_segment_error", index=i + 1, error=str(e)))
+                skipped += 1
+                continue
+
+            result = self._handle_transcript(text)
+            if result is None:
+                skipped += 1
+                continue
+
+            kind, payload = result
+            # Apply on the main thread and wait for it to finish before
+            # moving to the next segment — row state (current row, ID
+            # lookups) must stay in the same order the entries were
+            # spoken in, and confirmation dialogs are auto-approved here
+            # since batch import runs unattended.
+            done_event = threading.Event()
+            self.event_queue.put(("batch_step", (kind, payload, done_event)))
+            if not done_event.wait(timeout=20):
+                self._log(t("import_step_timeout", index=i + 1))
+                skipped += 1
+            else:
+                applied += 1
+
+        self._log(t("import_finished", applied=applied, skipped=skipped, total=total))
+        self._set_status("idle")
+
+    # ---------------- applying parsed fields (main thread only) ----------------
+
+    def _apply_fields(self, fields, auto_confirm_new_row=False):
+        key_fields = [(col, kind, val) for col, is_key, kind, val, raw in fields if is_key]
+        normal_fields = [(col, val, raw) for col, is_key, kind, val, raw in fields if not is_key]
+
+        if key_fields:
+            criteria = [(col, kind, val) for col, kind, val in key_fields if val not in (None, "")]
+            if criteria:
+                crit_str = ", ".join(f"{c}={v}" for c, k, v in criteria)
+                row = self.excel.find_row_by_criteria(criteria)
+                if row is not None:
+                    self.excel.current_row = row
+                    self._log(t("matched_row", criteria=crit_str))
+                else:
+                    should_create = auto_confirm_new_row or messagebox.askyesno(
+                        t("new_row_confirm_title"), t("new_row_confirm_body", criteria=crit_str)
+                    )
+                    if should_create:
+                        self.excel.start_new_row()
+                        for col, kind, val in criteria:
+                            try:
+                                self.excel.set_value(col, val)
+                            except Exception as e:
+                                self._log(t("write_error", error=str(e)))
+                        self._log(t("created_new_row", criteria=crit_str))
+                    else:
+                        self._log(t("cancelled_new_row"))
+                        self._refresh_grid()
+                        return  # drop the rest of this utterance too
+
+        for col, val, raw in normal_fields:
+            if val is None:
+                self._log(t("couldnt_parse_number", column=col, text=raw.strip()))
+            else:
+                try:
+                    self.excel.set_value(col, val)
+                except Exception as e:
+                    self._log(t("write_error", error=str(e)))
+
+        self._refresh_grid()
+
+    # ---------------- grid / row actions ----------------
+
+    def _next_row(self):
+        if self.excel:
+            self.excel.next_row()
+            self._refresh_grid()
+            self._log(t("moved_to_new_row"))
+
+    def _undo(self):
+        if self.excel:
+            if self.excel.undo_last():
+                self._refresh_grid()
+                self._log(t("undid_value"))
+            else:
+                self._log(t("nothing_to_undo"))
+
+    def _refresh_grid(self):
+        if not self.excel:
+            return
+        # If a cell editor is open (double-click edit in progress), close it
+        # without committing — the grid is about to be rebuilt underneath it
+        # and a lingering editor would sit misaligned over the new rows.
+        active_editor = getattr(self, "_active_cell_editor", None)
+        if active_editor is not None and active_editor.winfo_exists():
+            active_editor.destroy()
+        self._active_cell_editor = None
+        headers, rows = self.excel.get_grid()
+        self.tree.delete(*self.tree.get_children())
+        self.tree["columns"] = headers
+        for h in headers:
+            self.tree.heading(h, text=h)
+            self.tree.column(h, width=100)
+
+        self._tree_row_numbers = {}
+        for row_number, row in rows:
+            display = ["" if v is None else v for v in row]
+            tags = ("current",) if row_number == self.excel.current_row else ()
+            item_id = self.tree.insert("", "end", values=display, tags=tags)
+            self._tree_row_numbers[item_id] = row_number
+        self.tree.tag_configure("current", background="#fff3b0")
+
+    def _on_tree_double_click(self, event):
+        region = self.tree.identify("region", event.x, event.y)
+        if region != "cell":
+            return
+        row_id = self.tree.identify_row(event.y)
+        col_id = self.tree.identify_column(event.x)
+        if not row_id or not col_id:
+            return
+
+        row_number = self._tree_row_numbers.get(row_id)
+        columns = self.tree["columns"]
+        try:
+            col_index = int(col_id.replace("#", "")) - 1
+        except ValueError:
+            return
+        if row_number is None or not (0 <= col_index < len(columns)):
+            return
+        column_name = columns[col_index]
+
+        bbox = self.tree.bbox(row_id, col_id)
+        if not bbox:
+            return
+        x, y, width, height = bbox
+
+        current_value = self.tree.set(row_id, column_name)
+        edit_var = tk.StringVar(value=current_value)
+        edit_entry = ttk.Entry(self.tree, textvariable=edit_var)
+        edit_entry.place(x=x, y=y, width=width, height=height)
+        edit_entry.focus()
+        edit_entry.select_range(0, "end")
+        self._active_cell_editor = edit_entry
+
+        committed = False
+
+        def commit(event=None):
+            nonlocal committed
+            if committed:
+                return
+            committed = True
+            new_text = edit_var.get()
+            if edit_entry.winfo_exists():
+                edit_entry.destroy()
+            self._active_cell_editor = None
+            self._save_cell_edit(row_number, column_name, new_text)
+
+        def cancel(event=None):
+            nonlocal committed
+            committed = True
+            if edit_entry.winfo_exists():
+                edit_entry.destroy()
+            self._active_cell_editor = None
+
+        def on_destroy(event=None):
+            # Destroyed externally (grid refreshed mid-edit): treat as a
+            # cancel — the row layout just changed underneath the editor,
+            # so silently committing could surprise the user.
+            nonlocal committed
+            committed = True
+
+        edit_entry.bind("<Return>", commit)
+        edit_entry.bind("<Escape>", cancel)
+        edit_entry.bind("<FocusOut>", commit)
+        edit_entry.bind("<Destroy>", on_destroy)
+
+    def _save_cell_edit(self, row_number, column_name, new_text):
+        new_text = new_text.strip()
+
+        if new_text == "":
+            val = None
+        elif column_name in self.excel.key_columns:
+            _, val = parse_identifier(new_text)
+        elif column_name in self.excel.text_columns:
+            val = new_text
+        else:
+            try:
+                val = float(new_text)
+            except ValueError:
+                self._log(t("cell_edit_invalid_number", column=column_name, text=new_text))
+                return
+            self._check_range(column_name, val)
+
+        try:
+            self.excel.set_cell(row_number, column_name, val)
+        except Exception as e:
+            self._log(t("write_error", error=str(e)))
+            return
+
+        self._log(t("cell_edited", row=row_number, column=column_name))
+        self._refresh_grid()
+
+    # ---------------- event queue (thread-safe UI updates) ----------------
+
+    def _poll_queue(self):
+        try:
+            while True:
+                kind, payload = self.event_queue.get_nowait()
+                if kind == "status":
+                    status_key, status_text = payload
+                    colors = {
+                        "recording": "#c42b1c",
+                        "transcribing": "#0067c0",
+                        "importing_loading": "#0067c0",
+                        "importing_progress": "#0067c0",
+                        "model_loading": "#9a6a00",
+                        "idle": "#107c10",
+                    }
+                    self.status_label.config(
+                        text=status_text,
+                        foreground=colors.get(status_key, "#333333"),
+                    )
+                elif kind == "log":
+                    self.log_text.config(state="normal")
+                    self.log_text.insert("end", payload + "\n")
+                    self.log_text.see("end")
+                    self.log_text.config(state="disabled")
+                elif kind == "transcript":
+                    self.transcript_text.delete("1.0", "end")
+                    self.transcript_text.insert("1.0", payload)
+                elif kind == "apply_fields":
+                    self._apply_fields(payload)
+                elif kind == "batch_step":
+                    step_kind, step_payload, done_event = payload
+                    try:
+                        if step_kind == "fields":
+                            self._apply_fields(step_payload, auto_confirm_new_row=True)
+                        elif step_kind == "command":
+                            if step_payload == "next_row":
+                                self._next_row()
+                            elif step_payload == "undo":
+                                self._undo()
+                    finally:
+                        done_event.set()
+                elif kind == "command":
+                    if payload == "next_row":
+                        self._next_row()
+                    elif payload == "undo":
+                        self._undo()
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll_queue)
+
+    def on_close(self):
+        if self.recorder:
+            self.recorder.stop_listening()
+        self.root.destroy()
+
+
+def _enable_high_dpi():
+    """On Windows, declare the process DPI-aware BEFORE the Tk window is
+    created. Without this, on displays scaled above 100% (125%/150% is
+    standard on modern laptops) Windows renders the app at low resolution
+    and bitmap-stretches it, which is what makes text look blurry.
+    Returns the display scale factor (1.0 = 100%)."""
+    if sys.platform != "win32":
+        return 1.0
+    import ctypes
+    try:
+        # Per-monitor DPI awareness (Windows 8.1+): crisp on any monitor,
+        # including multi-monitor setups with different scale factors.
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            # System DPI awareness fallback (Vista+)
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            return 1.0
+    try:
+        return ctypes.windll.shcore.GetScaleFactorForDevice(0) / 100.0
+    except Exception:
+        return 1.0
+
+
+def main():
+    scale = _enable_high_dpi()
+    root = tk.Tk()
+    if scale > 1.0:
+        # Now that the process is DPI-aware, Tk needs to be told to draw
+        # everything proportionally larger — point-sized fonts follow this
+        # automatically; the window geometry is scaled explicitly below.
+        root.tk.call("tk", "scaling", scale * (96 / 72))
+    app = App(root, ui_scale=scale)
+    root.protocol("WM_DELETE_WINDOW", app.on_close)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

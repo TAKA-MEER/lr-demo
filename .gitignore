@@ -1,0 +1,31 @@
+# Virtual environment (never commit — it's huge and machine-specific)
+venv/
+.venv/
+env/
+
+# Python caches / compiled files
+__pycache__/
+*.py[cod]
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# Local app state and user data (each user gets their own)
+app_settings.json
+*.xlsx
+*.xls
+!sample*.xlsx
+
+# Whisper / model caches and recordings
+*.wav
+*.mp3
+*.m4a
+models/
+*.bin
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
