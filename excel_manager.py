@@ -36,8 +36,15 @@ def _values_match(cell_value, kind, target_value):
         except (TypeError, ValueError):
             return False
 
-    # text
-    return str(cell_value).strip().lower() == str(target_value).strip().lower()
+    # text — compared without regard to case, spaces or hyphens, so a
+    # spoken "TR90524" finds a cell holding "TR-90524".
+    from identifier_parser import canonical_id
+    return canonical_id(cell_value) == canonical_id(target_value)
+
+
+# Fewest digits two IDs must share before "same number, different
+# letters" is accepted as the same ID. Short numbers collide too easily.
+MIN_ID_DIGITS_FOR_LOOSE_MATCH = 3
 
 
 class ExcelManager:
@@ -160,9 +167,83 @@ class ExcelManager:
                 return r
         return None
 
+    def find_row_by_id_digits(self, criteria):
+        """
+        Fallback for when find_row_by_criteria() finds nothing: the letter
+        part of a spoken serial number is far more often misheard than its
+        digits ("TR-90524" comes back as "DR90524" or "ER90524"), so this
+        looks for a row whose ID has the same DIGITS even though the
+        letters differ. Dates in `criteria` must still match exactly.
+
+        Only succeeds when exactly ONE row qualifies — if two rows share
+        those digits there is no telling which was meant. Returns
+        (row, [(column_name, heard_value, cell_value), ...]) listing the
+        IDs that were matched by digits only, or None.
+        """
+        from identifier_parser import id_digits
+
+        loose_columns = [
+            col for col, kind, val in criteria
+            if kind != "date" and len(id_digits(val)) >= MIN_ID_DIGITS_FOR_LOOSE_MATCH
+        ]
+        if not loose_columns:
+            return None
+
+        found = []
+        max_row = max(self.ws.max_row, self.current_row)
+        for r in range(2, max_row + 1):
+            differences = []
+            ok = True
+            for col, kind, val in criteria:
+                col_idx = self.headers.get(col)
+                if col_idx is None:
+                    ok = False
+                    break
+                cell_val = self.ws.cell(row=r, column=col_idx).value
+                if _values_match(cell_val, kind, val):
+                    continue
+                if col in loose_columns and id_digits(cell_val) == id_digits(val):
+                    differences.append((col, val, cell_val))
+                    continue
+                ok = False
+                break
+            if ok and differences:
+                found.append((r, differences))
+        return found[0] if len(found) == 1 else None
+
+    def common_id_prefix(self, column_name):
+        """The letter prefix shared by every existing ID in a column
+        ("TR" if they all look like TR-xxxxx), or None if there are fewer
+        than two IDs, they have no letters, or they don't all agree."""
+        from identifier_parser import id_prefix
+
+        col_idx = self.headers.get(column_name)
+        if col_idx is None:
+            return None
+        prefixes = []
+        for r in range(2, self.ws.max_row + 1):
+            cell_val = self.ws.cell(row=r, column=col_idx).value
+            if cell_val not in (None, ""):
+                prefixes.append(id_prefix(cell_val))
+        if len(prefixes) < 2 or not prefixes[0] or len(set(prefixes)) != 1:
+            return None
+        return prefixes[0]
+
+    def _last_data_row(self):
+        """Number of the last row that actually holds a value (1 = only
+        the header row). ws.max_row can't be used for this: merely
+        READING an empty cell through ws.cell() makes openpyxl count that
+        row, so max_row creeps past the real data."""
+        for r in range(self.ws.max_row, 1, -1):
+            if any(self.ws.cell(row=r, column=c).value not in (None, "")
+                   for c in self.headers.values()):
+                return r
+        return 1
+
     def start_new_row(self):
-        """Move the current-row pointer to a fresh, unused row at the end."""
-        self.current_row = max(self.ws.max_row + 1, 2)
+        """Move the current-row pointer to a fresh, unused row directly
+        below the last row that has data in it."""
+        self.current_row = self._last_data_row() + 1
         self._last_write = None
         return self.current_row
 

@@ -15,6 +15,7 @@ asked whether to create a new one.
 Run:  python main.py
 """
 
+import datetime
 import json
 import os
 import sys
@@ -29,13 +30,14 @@ import i18n
 from i18n import t
 from excel_manager import ExcelManager
 from keyword_matcher import (
-    build_alias_map, split_into_segments, detect_command, find_matches,
+    build_alias_map, split_into_segments, split_on_commands, unassigned_tail,
+    is_session_marker_only,
     COMMAND_NEXT_ROW, COMMAND_UNDO,
 )
 from number_parser import parse_number
-from identifier_parser import parse_identifier, parse_date
-from text_parser import parse_text_value
-from expected_values import match_expected_value
+from identifier_parser import parse_identifier, parse_date, id_prefix
+from text_parser import parse_text_value, trim_lead_in
+from expected_values import match_expected_value, match_expected_value_at_keyword
 from recorder import PushToTalkRecorder
 from transcriber import Transcriber
 import presets
@@ -154,6 +156,10 @@ class App:
         self.excel = None
         self.aliases = {}
         self.expected_values = {}
+        # Row most recently created by speaking an ID, and the IDs from
+        # the last ID-only utterance (see _apply_fields / _go_to_row).
+        self._voice_created_row = None
+        self._pending_ids = []
         self.expected_ranges = {}
         self.alias_map = {}
         self.hotkey = DEFAULT_HOTKEY
@@ -435,6 +441,8 @@ class App:
         self.excel.key_columns = key_columns
         self.excel.text_columns = text_columns
         self.alias_map = build_alias_map(self.aliases)
+        self._voice_created_row = None
+        self._pending_ids = []
         self.hotkey_label.config(text=t("hold_to_talk", key=self.hotkey))
         self.file_label.config(text=os.path.basename(path))
 
@@ -624,11 +632,13 @@ class App:
 
     def _handle_transcript(self, text, log_transcript=True):
         """
-        Given a transcribed text string, works out whether it's a voice
-        command or a set of column values. Returns ("command", cmd_str),
-        ("fields", fields_list), or None if there's nothing actionable
-        (already logged why). Shared between live push-to-talk and
-        batch recording import so both behave identically.
+        Given a transcribed text string, works out what to do with it.
+        Returns a list of steps in the order they were spoken — each one
+        ("command", cmd_str) or ("fields", fields_list) — or None if
+        there's nothing actionable (already logged why). A short clip is
+        usually a single step; a longer one can be values, a voice command
+        ("次の行へ"), then more values. Shared between live push-to-talk
+        and batch recording import so both behave identically.
         """
         if log_transcript:
             self.event_queue.put(("transcript", text))
@@ -640,13 +650,34 @@ class App:
             self._log(t("no_excel_open"))
             return None
 
-        command = detect_command(text)
-        if command:
-            return ("command", command)
+        parts, ignored_phrases = split_on_commands(text)
+        for phrase in ignored_phrases:
+            self._log(t("command_phrase_ignored", phrase=phrase))
 
-        segments = split_into_segments(text, self.alias_map)
+        steps = []
+        for kind, payload in parts:
+            if kind == "command":
+                steps.append(("command", payload))
+            else:
+                fields = self._parse_fields(payload)
+                if fields:
+                    steps.append(("fields", fields))
+
+        if not steps:
+            # 「記録を開始します」 on its own is expected to hold no data.
+            if not is_session_marker_only(text):
+                self._log(t("no_keyword_heard", text=text))
+            return None
+        return steps
+
+    def _parse_fields(self, text):
+        """
+        Works out the column values spoken in `text` — one stretch of an
+        utterance with no voice command in it. Returns a fields list for
+        _apply_fields, or None if no keyword was heard.
+        """
+        segments = split_into_segments(text, self.alias_map, with_spans=True)
         if not segments:
-            self._log(t("no_keyword_heard", text=text))
             return None
 
         # Implicit date reference: naturally-spoken utterances often lead
@@ -659,10 +690,9 @@ class App:
         # requires the explicit keyword, since a bare date alone doesn't
         # say which ID column it belongs in.
         implicit_id_field = None
-        has_key_field = any(col in self.excel.key_columns for col, _v, _f in segments)
+        has_key_field = any(seg[0] in self.excel.key_columns for seg in segments)
         if not has_key_field and self.excel.key_columns:
-            matches = find_matches(text, self.alias_map)
-            preamble = text[:matches[0][0]] if matches else ""
+            preamble = text[:segments[0][3]]
             date_val = parse_date(preamble) if preamble.strip() else None
             if date_val is not None:
                 for key_col in self.excel.key_columns:
@@ -674,23 +704,34 @@ class App:
                     self._log(t("implicit_date_no_row", date=date_val))
 
         # Parse each matched keyword's trailing text. ID columns are parsed
-        # as identifiers (date/number/text) for row lookup; text columns
-        # are matched against configured expected values if any are set
-        # (more robust than generic cleanup — real speech has far more
-        # filler patterns than a fixed strip-list can cover), falling back
-        # to generic cleanup otherwise; everything else is a number.
+        # as identifiers (date/code/number/text) for row lookup; text
+        # columns are matched against configured expected values if any
+        # are set (more robust than generic cleanup — real speech has far
+        # more filler patterns than a fixed strip-list can cover), falling
+        # back to generic cleanup otherwise; everything else is a number.
         fields = [implicit_id_field] if implicit_id_field else []
-        for column, value_text, was_fuzzy in segments:
+        for column, value_text, was_fuzzy, kw_start, kw_end, is_last in segments:
             if was_fuzzy:
                 self._log(t("fuzzy_match_used", column=column))
+            single_value = True  # a number, an ID, or one of a fixed set of words
             if column in self.excel.key_columns:
                 kind, val = parse_identifier(value_text)
                 fields.append((column, True, kind, val, value_text))
             elif column in self.excel.text_columns:
                 expected = self.expected_values.get(column)
                 val = match_expected_value(value_text, expected) if expected else None
+                if val is None and expected:
+                    # The keyword may be part of its own value (極性 inside
+                    # 減極性) with the keyword proper misheard — then the
+                    # value sits ACROSS the keyword, not after it.
+                    val = match_expected_value_at_keyword(text, kw_start, kw_end, expected)
+                    if val is not None:
+                        self._log(t("expected_value_at_keyword", column=column, value=val))
                 if val is None:
-                    val = parse_text_value(value_text)
+                    single_value = False  # free text: it keeps everything said
+                    # When another keyword follows, whatever comes after
+                    # this value's last 。 is the lead-in to that keyword.
+                    val = parse_text_value(value_text if is_last else trim_lead_in(value_text))
                     if expected and val:
                         self._log(t("no_expected_match", column=column, text=val))
                 fields.append((column, False, "text", val, value_text))
@@ -700,7 +741,12 @@ class App:
                     self._check_range(column, val)
                 fields.append((column, False, "number", val, value_text))
 
-        return ("fields", fields)
+            if is_last and single_value:
+                leftover = unassigned_tail(value_text)
+                if leftover:
+                    self._log(t("unassigned_text", column=column, text=leftover))
+
+        return fields
 
     def _check_range(self, column, val):
         """Logs a warning if val falls outside the configured expected
@@ -732,9 +778,7 @@ class App:
             self._set_status("idle")
             return
 
-        result = self._handle_transcript(text)
-        if result:
-            kind, payload = result
+        for kind, payload in self._handle_transcript(text) or []:
             if kind == "command":
                 self.event_queue.put(("command", payload))
             elif kind == "fields":
@@ -798,21 +842,25 @@ class App:
                 skipped += 1
                 continue
 
-            result = self._handle_transcript(text)
-            if result is None:
+            steps = self._handle_transcript(text)
+            if not steps:
                 skipped += 1
                 continue
 
-            kind, payload = result
-            # Apply on the main thread and wait for it to finish before
-            # moving to the next segment — row state (current row, ID
-            # lookups) must stay in the same order the entries were
-            # spoken in, and confirmation dialogs are auto-approved here
-            # since batch import runs unattended.
-            done_event = threading.Event()
-            self.event_queue.put(("batch_step", (kind, payload, done_event)))
-            if not done_event.wait(timeout=20):
-                self._log(t("import_step_timeout", index=i + 1))
+            # Apply on the main thread and wait for each step to finish
+            # before moving on — row state (current row, ID lookups) must
+            # stay in the same order the entries were spoken in, and
+            # confirmation dialogs are auto-approved here since batch
+            # import runs unattended.
+            timed_out = False
+            for kind, payload in steps:
+                done_event = threading.Event()
+                self.event_queue.put(("batch_step", (kind, payload, done_event)))
+                if not done_event.wait(timeout=20):
+                    self._log(t("import_step_timeout", index=i + 1))
+                    timed_out = True
+                    break
+            if timed_out:
                 skipped += 1
             else:
                 applied += 1
@@ -825,31 +873,24 @@ class App:
     def _apply_fields(self, fields, auto_confirm_new_row=False):
         key_fields = [(col, kind, val) for col, is_key, kind, val, raw in fields if is_key]
         normal_fields = [(col, val, raw) for col, is_key, kind, val, raw in fields if not is_key]
+        criteria = [(col, kind, val) for col, kind, val in key_fields if val not in (None, "")]
 
-        if key_fields:
-            criteria = [(col, kind, val) for col, kind, val in key_fields if val not in (None, "")]
-            if criteria:
-                crit_str = ", ".join(f"{c}={v}" for c, k, v in criteria)
-                row = self.excel.find_row_by_criteria(criteria)
-                if row is not None:
-                    self.excel.current_row = row
-                    self._log(t("matched_row", criteria=crit_str))
-                else:
-                    should_create = auto_confirm_new_row or messagebox.askyesno(
-                        t("new_row_confirm_title"), t("new_row_confirm_body", criteria=crit_str)
-                    )
-                    if should_create:
-                        self.excel.start_new_row()
-                        for col, kind, val in criteria:
-                            try:
-                                self.excel.set_value(col, val)
-                            except Exception as e:
-                                self._log(t("write_error", error=str(e)))
-                        self._log(t("created_new_row", criteria=crit_str))
-                    else:
-                        self._log(t("cancelled_new_row"))
-                        self._refresh_grid()
-                        return  # drop the rest of this utterance too
+        carried = []
+        if criteria:
+            # IDs spoken one per breath belong to the same record
+            # (「日付は10月5日。」 … 「製造番号はTR-90524です。」), so the IDs
+            # from the directly preceding ID-only utterance are carried
+            # over and looked up together with the ones spoken now.
+            spoken_columns = {col for col, _kind, _val in criteria}
+            carried = [c for c in self._pending_ids if c[0] not in spoken_columns]
+            if not self._go_to_row(criteria, carried, auto_confirm_new_row):
+                self._pending_ids = []
+                self._refresh_grid()
+                return  # new row declined: drop the rest of this utterance too
+
+        # Only an utterance of nothing but IDs leaves them pending; once a
+        # value has been written the record is under way.
+        self._pending_ids = carried + criteria if criteria and not normal_fields else []
 
         for col, val, raw in normal_fields:
             if val is None:
@@ -862,11 +903,136 @@ class App:
 
         self._refresh_grid()
 
+    def _go_to_row(self, criteria, carried, auto_confirm_new_row):
+        """
+        Moves to the row identified by the ID values just spoken
+        (`criteria`) together with any carried over from the previous
+        ID-only utterance (`carried`) — finding it, completing the row
+        that was just started, or creating a new one. Returns False only
+        if the user declined to create a new row.
+        """
+        def describe(crit):
+            return ", ".join(f"{c}={self._format_id(v)}" for c, _k, v in crit)
+
+        def write_ids(crit):
+            for col, _kind, val in crit:
+                try:
+                    self.excel.set_value(col, val)
+                except Exception as e:
+                    self._log(t("write_error", error=str(e)))
+
+        full = carried + criteria
+        matched_by = describe(full)
+        matched_by_number = False
+
+        row = self.excel.find_row_by_criteria(full)
+        if row is None:
+            # No exact match — but the letters of a serial number are
+            # misheard far more often than its digits, so a single row
+            # with the same digits is very likely the one meant
+            # ("DR90524" heard, "TR-90524" in the sheet).
+            loose = self.excel.find_row_by_id_digits(full)
+            if loose is not None:
+                loose_row, differences = loose
+                heard = ", ".join(self._format_id(v) for _c, v, _cell in differences)
+                existing = ", ".join(str(cell) for _c, _v, cell in differences)
+                if auto_confirm_new_row or messagebox.askyesno(
+                    t("loose_row_confirm_title"),
+                    t("loose_row_confirm_body", heard=heard, existing=existing),
+                ):
+                    row = loose_row
+                    matched_by_number = True
+                    self._log(t("matched_row_by_number", heard=heard, existing=existing))
+        if row is None and carried:
+            # Nothing has all of those IDs; what was just said may still
+            # identify an existing row on its own.
+            row = self.excel.find_row_by_criteria(criteria)
+            matched_by = describe(criteria)
+
+        if row is not None:
+            if row != self._voice_created_row:
+                self._voice_created_row = None
+            self.excel.current_row = row
+            if not matched_by_number:
+                self._log(t("matched_row", criteria=matched_by))
+            return True
+
+        if self._completes_new_row(criteria):
+            # A further ID for the row the previous ID just created, not
+            # the start of yet another row.
+            write_ids(criteria)
+            self._log(t("added_id_to_new_row", criteria=describe(criteria)))
+            return True
+
+        if not (auto_confirm_new_row or messagebox.askyesno(
+            t("new_row_confirm_title"), t("new_row_confirm_body", criteria=describe(full))
+        )):
+            self._log(t("cancelled_new_row"))
+            return False
+
+        # Worked out before writing, so the new row isn't compared
+        # against itself.
+        warnings = self._new_row_warnings(full)
+        self._voice_created_row = self.excel.start_new_row()
+        write_ids(full)
+        self._log(t("created_new_row", criteria=describe(full)))
+        for warning in warnings:
+            self._log(warning)
+        return True
+
+    @staticmethod
+    def _format_id(value):
+        """ID value as shown in log lines: 90524.0 reads as 90524."""
+        if isinstance(value, float) and value.is_integer():
+            return str(int(value))
+        return str(value)
+
+    def _completes_new_row(self, criteria):
+        """True if `criteria` are further IDs for the row that was just
+        created by voice: we're still on that row, and every ID column
+        being spoken now is still empty in it."""
+        row = self._voice_created_row
+        if row is None or row != self.excel.current_row:
+            return False
+        for col, _kind, _val in criteria:
+            col_idx = self.excel.headers.get(col)
+            if col_idx is None:
+                return False
+            if self.excel.ws.cell(row=row, column=col_idx).value not in (None, ""):
+                return False
+        return True
+
+    def _new_row_warnings(self, criteria):
+        """
+        Sanity checks on the ID values a new row is about to be created
+        with — the two things a noisy recording most often gets wrong
+        there. Purely informational: the row is still created as heard.
+          - a date more than a year from today (a misheard year: 2026
+            heard as 2016 or 2020)
+          - a serial number whose letters differ from the prefix every
+            other entry in that column shares (TR- heard as DR/ER)
+        """
+        warnings = []
+        today = datetime.date.today()
+        for col, kind, val in criteria:
+            if kind == "date":
+                if abs((val - today).days) > 366:
+                    warnings.append(t("date_far_from_today", column=col, date=val))
+            else:
+                prefix = self.excel.common_id_prefix(col)
+                if prefix and id_prefix(val) != prefix:
+                    warnings.append(t(
+                        "id_prefix_differs", column=col,
+                        heard=self._format_id(val), prefix=prefix,
+                    ))
+        return warnings
+
     # ---------------- grid / row actions ----------------
 
     def _next_row(self):
         if self.excel:
             self.excel.next_row()
+            self._pending_ids = []
             self._refresh_grid()
             self._log(t("moved_to_new_row"))
 

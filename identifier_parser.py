@@ -12,6 +12,11 @@ Returns (kind, value):
   kind = "text"   -> value is a normalized string (alphanumeric serial
                       numbers, or anything that isn't clearly a date or
                       a number)
+
+An alphanumeric code such as "TR-90524" is kept whole as text ("TR-90524")
+rather than being reduced to its digits — and never read as the negative
+number -90524 because of its hyphen. canonical_id() / id_digits() are the
+helpers excel_manager uses to compare such codes against the sheet.
 """
 
 import re
@@ -26,6 +31,103 @@ _JP_DATE_RE = re.compile(
 )
 _ISO_DATE_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
 _SHORT_DATE_RE = re.compile(r"(?<!\d)(\d{1,2})[-/](\d{1,2})(?!\d)")
+
+
+# ---------------- alphanumeric codes (serial numbers) ----------------
+
+# Hyphen look-alikes Whisper may write between the letters and digits.
+_HYPHEN_CHARS = "‐‑‒–—―−ｰ"
+# A run of letters/digits (inner hyphens allowed, or one space between
+# the parts) — only counts as a code if it has both a letter and a digit.
+_CODE_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[- ]?[A-Za-z0-9]+)*")
+
+# Letter names as Whisper writes them when it spells a prefix out in
+# katakana ("ティーアール" for "TR"). Longest names first so that
+# "ダブリュー" isn't read as "ダ" + ...
+_KATAKANA_LETTERS = sorted([
+    ("エー", "A"), ("エイ", "A"), ("ビー", "B"), ("シー", "C"), ("ディー", "D"),
+    ("デー", "D"), ("イー", "E"), ("エフ", "F"), ("ジー", "G"), ("エイチ", "H"),
+    ("エッチ", "H"), ("アイ", "I"), ("ジェー", "J"), ("ジェイ", "J"), ("ケー", "K"),
+    ("ケイ", "K"), ("エル", "L"), ("エム", "M"), ("エヌ", "N"), ("オー", "O"),
+    ("ピー", "P"), ("キュー", "Q"), ("アール", "R"), ("エス", "S"), ("ティー", "T"),
+    ("テー", "T"), ("ユー", "U"), ("ブイ", "V"), ("ヴィー", "V"), ("ダブリュー", "W"),
+    ("エックス", "X"), ("ワイ", "Y"), ("ゼット", "Z"),
+], key=lambda pair: -len(pair[0]))
+_KANJI_DIGITS = {"〇": "0", "零": "0", "一": "1", "二": "2", "三": "3", "四": "4",
+                 "五": "5", "六": "6", "七": "7", "八": "8", "九": "9"}
+_KATAKANA_CODE_RE = re.compile(
+    r"([ァ-ヴー]+)[\s\-のノ]*([0-9〇零一二三四五六七八九]+(?:-?[0-9A-Za-z]+)*)"
+)
+
+
+def _katakana_to_letters(run):
+    """"ティーアール" -> "TR". None unless the WHOLE run is letter names."""
+    letters = []
+    pos = 0
+    while pos < len(run):
+        for name, letter in _KATAKANA_LETTERS:
+            if run.startswith(name, pos):
+                letters.append(letter)
+                pos += len(name)
+                break
+        else:
+            return None
+    return "".join(letters) or None
+
+
+def parse_code(text):
+    """
+    Finds an alphanumeric code (letters + digits, e.g. a serial number) in
+    `text` and returns it tidied up — upper-cased, spaces removed, the
+    hyphen kept if one was there: "tr-90524" -> "TR-90524",
+    "DR 90524" -> "DR90524", "ティーアール90524" -> "TR90524",
+    "エスエヌ〇〇一" -> "SN001". Returns None if there is no such code
+    (a plain number is not a code — parse_number handles those).
+    """
+    if not text:
+        return None
+    normalized = unicodedata.normalize("NFKC", text)
+    for ch in _HYPHEN_CHARS:
+        normalized = normalized.replace(ch, "-")
+
+    for m in _CODE_TOKEN_RE.finditer(normalized):
+        token = m.group(0)
+        if re.search(r"[A-Za-z]", token) and re.search(r"\d", token):
+            return token.replace(" ", "").upper()
+
+    m = _KATAKANA_CODE_RE.search(normalized)
+    if m:
+        letters = _katakana_to_letters(m.group(1))
+        if letters:
+            digits = "".join(_KANJI_DIGITS.get(ch, ch) for ch in m.group(2))
+            return (letters + digits).upper()
+    return None
+
+
+def canonical_id(value):
+    """Form used to compare two IDs: case, spaces, hyphens and other
+    punctuation don't count, so "TR-90524", "tr90524" and "TR 90524" are
+    all the same ID."""
+    if value is None:
+        return ""
+    s = unicodedata.normalize("NFKC", str(value)).upper()
+    return "".join(ch for ch in s if ch.isalnum())
+
+
+def id_digits(value):
+    """Just the digits of an ID ("TR-90524" -> "90524", 90524.0 ->
+    "90524"). Empty string if it has none, or for a non-whole number."""
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        return str(int(value)) if float(value).is_integer() else ""
+    return "".join(re.findall(r"\d", unicodedata.normalize("NFKC", str(value))))
+
+
+def id_prefix(value):
+    """The leading letters of an ID ("TR-90524" -> "TR"), or ""."""
+    m = re.match(r"[A-Z]+", canonical_id(value)) if not isinstance(value, (int, float)) else None
+    return m.group(0) if m else ""
 
 
 def _int_from_digits_or_kanji(s):
@@ -133,7 +235,8 @@ def parse_date(text):
 def parse_identifier(text):
     """
     Returns (kind, value) — see module docstring.
-    Tries date first, then plain number, then falls back to raw text.
+    Tries date first, then an alphanumeric code, then plain number,
+    then falls back to raw text.
     """
     if not text or not text.strip():
         return ("text", "")
@@ -141,6 +244,10 @@ def parse_identifier(text):
     date_val = parse_date(text)
     if date_val is not None:
         return ("date", date_val)
+
+    code = parse_code(text)
+    if code is not None:
+        return ("text", code)
 
     num_val = parse_number(text)
     if num_val is not None:
@@ -163,3 +270,28 @@ if __name__ == "__main__":
     ]
     for t in tests:
         print(t, "->", parse_identifier(t))
+
+    print("--- codes ---")
+    code_tests = [
+        ("は、TR-90524です。測定結果を報告します。まず、", ("text", "TR-90524")),
+        ("は、DR90524です。", ("text", "DR90524")),
+        ("はER90524です", ("text", "ER90524")),
+        ("はＴＲ－９０５２４です", ("text", "TR-90524")),
+        ("tr 90524", ("text", "TR90524")),
+        ("はティーアールの90524です", ("text", "TR90524")),
+        ("エスエヌ〇〇一", ("text", "SN001")),
+        ("は90524です", ("number", 90524.0)),
+        ("は、ir、10.524で、", ("number", 10.524)),
+        ("ナンバー5", ("number", 5.0)),
+        ("2026年10月5日", ("date", datetime.date(2026, 10, 5))),
+    ]
+    for text, expected in code_tests:
+        result = parse_identifier(text)
+        status = "OK" if result == expected else "CHECK"
+        print(f"[{status}] parse_identifier({text!r}) = {result!r} (expected {expected!r})")
+    for a, b, same in [("TR-90524", "tr90524", True), ("TR-90524", "DR90524", False)]:
+        got = canonical_id(a) == canonical_id(b)
+        print(f"[{'OK' if got == same else 'CHECK'}] canonical_id({a!r}) == canonical_id({b!r}) -> {got}")
+    for value, expected in [("TR-90524", "90524"), (90524.0, "90524"), (10.524, ""), ("DR90524", "90524")]:
+        got = id_digits(value)
+        print(f"[{'OK' if got == expected else 'CHECK'}] id_digits({value!r}) = {got!r}")

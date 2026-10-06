@@ -46,6 +46,30 @@ _JP_DECIMAL_MARKERS = ("点",)
 _JP_NEGATIVE_MARKERS = ("マイナス", "まいなす", "負の", "ネガティブ")
 
 _JP_NUMERAL_CHARS = set(_JP_DIGITS) | set(_JP_UNITS) | {_JP_BIG_UNIT} | set("".join(_JP_DECIMAL_MARKERS))
+_JP_NUMERAL_RUN_RE = re.compile("[" + "".join(sorted(_JP_NUMERAL_CHARS)) + "]+")
+
+# A literal number: optional minus sign, digits with optional thousands
+# separators ("5,000"), optional decimals. The minus sign only counts when
+# it isn't glued to a preceding letter or digit — in "TR-90524" or "10-5"
+# the hyphen is a separator, not a sign.
+_DIGITS_RE = re.compile(r"(?:(?<![0-9A-Za-z])-)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+
+# Digits immediately followed by a kanji magnitude, the way Whisper often
+# writes large round numbers: "1万", "1万2千", "3.5万", "5千".
+_MIXED_MAGNITUDE_RE = re.compile(
+    r"(?:(\d+(?:\.\d+)?)万)?(?:(\d+(?:\.\d+)?)千)?(?:(\d+)百)?(\d+(?:\.\d+)?)?"
+)
+
+
+def _mixed_magnitude(text, start):
+    """If the digits at text[start:] are written with kanji magnitudes
+    (1万2千), returns their combined value; otherwise None."""
+    m = _MIXED_MAGNITUDE_RE.match(text, start)
+    if not m or not (m.group(1) or m.group(2) or m.group(3)):
+        return None
+    man, sen, hyaku, rest = m.groups()
+    return (float(man or 0) * 10000 + float(sen or 0) * 1000
+            + float(hyaku or 0) * 100 + float(rest or 0))
 
 
 def _kanji_int(s):
@@ -87,8 +111,16 @@ def _parse_japanese(text):
             text = text.replace(marker, "")
             break
 
-    # Only keep numeral-relevant characters, in order, collapsing everything else
-    kept = "".join(ch for ch in text if ch in _JP_NUMERAL_CHARS)
+    # Take the first unbroken run of numeral characters (ignoring spaces
+    # inside it). Collecting numeral characters from across the whole
+    # text would turn ordinary words into numbers — "問題ない点" has a 点
+    # in it, "一部" a 一 — so a run only counts if it contains an actual
+    # digit or unit, not just a decimal marker on its own.
+    kept = None
+    for run in _JP_NUMERAL_RUN_RE.findall("".join(text.split())):
+        if any(ch in _JP_DIGITS or ch in _JP_UNITS or ch == _JP_BIG_UNIT for ch in run):
+            kept = run
+            break
     if not kept:
         return None
 
@@ -228,10 +260,14 @@ def parse_number(text):
             break
 
     # 1. Literal digits (after normalization this also catches full-width)
-    digit_match = re.search(r"-?\d+(\.\d+)?", normalized)
+    digit_match = _DIGITS_RE.search(normalized)
     if digit_match:
         try:
-            val = float(digit_match.group(0))
+            val = float(digit_match.group(0).replace(",", ""))
+            digits_start = digit_match.start() + (1 if digit_match.group(0).startswith("-") else 0)
+            mixed = _mixed_magnitude(normalized, digits_start)
+            if mixed is not None:
+                val = -mixed if val < 0 else mixed
             if negative_prefix:
                 val = -abs(val)
             return val
@@ -288,6 +324,23 @@ if __name__ == "__main__":
         ("３７．２度", 37.2),
         ("九十九", 99.0),
         ("千二百三十四", 1234.0),
+        # Hyphen glued to a code is a separator, not a minus sign
+        ("TR-90524", 90524.0),
+        ("-5", -5.0),
+        ("は-3.5度", -3.5),
+        # Thousands separators and digit+kanji magnitudes
+        ("5,000", 5000.0),
+        ("１２，５００", 12500.0),
+        ("1万", 10000.0),
+        ("1万2千", 12000.0),
+        ("3.5万", 35000.0),
+        ("5千", 5000.0),
+        ("マイナス1万", -10000.0),
+        # Ordinary words that merely contain a numeral-ish character
+        ("は問題ない点を確認", None),
+        ("七十二 点 五", 72.5),
+        ("は百四十二でした。点検済み", 142.0),
+        ("点五", 0.5),
     ]
     for text, expected in tests:
         result = parse_number(text)

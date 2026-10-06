@@ -98,6 +98,64 @@ always appending new ones.
 - You can flag more than one column as an ID column (e.g. both a serial
   number and a date) — a match requires all the ID values mentioned in
   that utterance to match the same row.
+- **IDs said one per breath belong to the same record.** Saying
+  「日付は10月5日」, pausing, then 「製造番号はTR-90524です」 gives one row
+  with both — the second ID completes the row the first one started (or
+  is looked up together with it) instead of starting another row.
+- **Serial numbers with letters are kept whole**: "TR-90524" is stored as
+  `TR-90524`, not as the number 90524 (and never as −90524 because of the
+  hyphen). Case, spaces and the hyphen don't matter when looking a row
+  up, so a spoken "TR90524" finds a cell holding `TR-90524`. A prefix
+  spelled out in katakana (ティーアール90524) is read as letters too.
+- **Misheard letters still find the right row.** On noisy recordings the
+  letters of a serial number are misheard far more often than its digits
+  ("TR-90524" comes back as "DR90524" or "ER90524"). If nothing matches
+  exactly but exactly one row has the same digits, that row is offered:
+  live, a popup asks whether to use it; during an import it's used
+  automatically. Either way the log says the row was matched by number
+  only, and the sheet keeps its own spelling of the ID.
+- **Two sanity checks when a new row is created** (log only — the row is
+  still created as heard): a date more than a year from today (a
+  misheard year, e.g. 2016 for 2026), and a serial number whose letters
+  differ from the prefix every other entry in that column shares.
+
+### Speaking a whole record in one go
+
+You don't have to release the hotkey between fields. A full record can
+be spoken as ordinary sentences, live or in a recording:
+
+> 記録を開始します。本日の日付は2026年10月5日、対象の製造番号はTR-90524
+> です。まず、巻線抵抗は100です。続いて、絶縁抵抗も100です。…最終的な
+> 判定は合格とします。最後に備考として、外装に微小なかすり傷があります。
+> 記録を終了します。
+
+A few things make this work:
+
+- **「記録を開始します」 / 「記録を終了します」 are understood as the start
+  and end of a record** and never end up inside a value (a 備考 said last
+  would otherwise swallow the sign-off).
+- **Lead-in words are dropped from text values**: 「備考として、…」,
+  「備考については…」 store just the remark. For a text value followed by
+  another keyword, the start of the next sentence (「…。最後に」) isn't
+  kept either.
+- **One misheard keyword doesn't lose its field.** When most keywords in
+  an utterance are recognized and one comes out as a sound-alike
+  (励磁電流 → 麗児電流, 判定 → 犯定), it's recovered by pronunciation.
+  This is deliberately strict — the pronunciation has to be the same,
+  or one sound off for long keywords — because in a long sentence plenty
+  of ordinary words are *nearly* a keyword (安定 vs 判定).
+- **A keyword hidden inside its own value still counts.** If 極性 itself
+  is misheard but 減極性 is there (「特定は減極性である…」), 減極性 is
+  stored.
+- **You're told when something wasn't stored.** If whole sentences follow
+  the last recognized value and no keyword is found in them — usually a
+  field whose keyword was misheard beyond recovery — the log quotes that
+  text instead of dropping it silently.
+- **Voice commands work mid-utterance, in order**: 「巻線抵抗は100です。
+  次の行へ。巻線抵抗は200です。」 fills one row, moves on, fills the next.
+  A command has to stand as its own clause, though — 次の行 buried inside
+  other words (次の行程, or a garbled transcription) is not a command, and
+  the log says so.
 
 ### Filling in words, not just numbers
 
@@ -119,6 +177,14 @@ strip-list can cover, but matching against a known vocabulary sidesteps
 the problem entirely. Saying 「判定としては非常に合格という感じです」
 correctly stores just **合格**, filler and all, because 合格 is what it's
 looking for.
+
+Phonetic matching never guesses between two values. If a garbled
+transcription sounds about equally like more than one expected value
+(e.g. "原極性", which is no closer to 減極性 than to 加極性), the app
+treats it as *no match*: the cleaned text is stored as heard and a log
+line flags it for you to check, instead of one of the two values being
+written as if it had been recognized. The same goes for a fragment that
+every value shares ("極性" on its own).
 
 **For free-form text** (notes, names — anything without a fixed set of
 valid values), leave "Expected values" blank. The app falls back to
@@ -352,10 +418,14 @@ background, so there's a short pause after saving):
 - ID-column date matching assumes the current year if you don't say one
   ("7月3日" → this year's July 3rd) — say the year explicitly
   (2026年7月3日) if you're logging past or future dates.
-- Alphanumeric serial numbers with letters (e.g. "SN001") will have only
-  the numeric part (001) recognized, since it's parsed as a number —
-  works well for purely numeric IDs, less well for mixed letter/number
-  serials.
+- **The letters of a serial number are the least reliable thing Whisper
+  hears** on a noisy recording. The app keeps them as heard ("DR90524")
+  and can still find the right existing row by its digits, but when a
+  *new* row is created the misheard letters go into the sheet as they
+  are — check the ID of any row created from a recording. Digits-only
+  matching needs at least 3 digits and exactly one candidate row.
+- A purely numeric serial with leading zeros ("00123") is stored as the
+  number 123.
 - **The `.voice_config.json` file must stay next to its matching `.xlsx`
   file, with matching names.** If you rename or move the spreadsheet
   without its config file, the app falls back to default keywords (the
@@ -368,8 +438,30 @@ background, so there's a short pause after saving):
   keywords won't all make it into every single prompt, but your most
   recently configured keywords are prioritized first.
 
+## Checking that nothing broke
+
+After changing any of the parsing code, run:
+
+```
+python tests/field_test.py
+```
+
+It replays a real field test — one inspection record spoken at a noisy
+site, as transcribed by six Whisper model sizes, mistakes included —
+through the app's actual parsing and row logic against a temporary
+workbook, and checks what ends up in each cell. It also runs every
+module's built-in checks. It needs no microphone, speech model or
+window and takes a few seconds; the last line reads "34 of 34 checks
+passed" when all is well. A `[FAIL]` line shows what was expected in the
+sheet and what was written instead.
+
+It does not test speech recognition itself, audio cleanup, the recording
+splitter or the GUI — those still need a real recording.
+
 ## Files
 
+- `tests/field_test.py` — regression check built from real field-test
+  transcripts (see "Checking that nothing broke")
 - `main.py` — GUI app, entry point
 - `recorder.py` — push-to-talk microphone capture
 - `audio_file_loader.py` — decodes an imported recording (wav/mp3/m4a)
@@ -490,6 +582,60 @@ Excelファイルの該当する列に入力されます。音声認識は
 - 複数の列をID列として指定できます（例：シリアル番号と日付の両方）。この場合、
   その発話で言及されたすべてのID値が同じ行に一致していることが、一致の条件と
   なります。
+- **別々に発話したIDも同じ記録として扱います。** 「日付は10月5日」と言い、間を
+  置いてから「製造番号はTR-90524です」と言うと、両方が入った1行になります。
+  2つ目のIDは新しい行を始めるのではなく、1つ目で始まった行を補完します
+  （または1つ目と合わせて検索されます）。
+- **英字を含むシリアル番号はそのまま保持します。**「TR-90524」は数値の 90524
+  ではなく `TR-90524` として保存されます（ハイフンのせいで −90524 になることも
+  ありません）。行を検索するときは大文字・小文字、スペース、ハイフンの有無を
+  区別しないため、「TR90524」と発話しても `TR-90524` のセルが見つかります。
+  カタカナで書き起こされた英字（ティーアール90524）も英字として読み取ります。
+- **英字が聞き間違えられても正しい行を見つけます。** 騒音下の録音では、
+  シリアル番号の数字よりも英字のほうがはるかに聞き間違えられやすくなります
+  （「TR-90524」が「DR90524」や「ER90524」になる）。完全に一致する行がなくても、
+  同じ数字を持つ行がちょうど1つだけあれば、その行を候補にします。リアルタイム
+  入力では使用するかどうかを確認するポップアップが表示され、録音の読み込み
+  では自動的に使用されます。どちらの場合も、番号のみで照合したことがログに
+  記録され、シート上のIDの表記は変更されません。
+- **新しい行を作成するときの2つのチェック**（ログのみ。行は認識したまま作成
+  されます）：今日から1年以上離れた日付（年の聞き間違い。例：2026 が 2016 に）
+  と、その列の他の値すべてに共通する英字とは異なる英字で始まるシリアル番号。
+
+### 1件の記録をまとめて話す
+
+項目ごとにホットキーを離す必要はありません。リアルタイムでも録音でも、1件の
+記録を普通の文章として続けて話すことができます。
+
+> 記録を開始します。本日の日付は2026年10月5日、対象の製造番号はTR-90524
+> です。まず、巻線抵抗は100です。続いて、絶縁抵抗も100です。…最終的な
+> 判定は合格とします。最後に備考として、外装に微小なかすり傷があります。
+> 記録を終了します。
+
+これを支える仕組み：
+
+- **「記録を開始します」「記録を終了します」は記録の開始・終了として認識され**、
+  値の中には入りません（そうしないと、最後に話した備考が終了の言葉まで
+  取り込んでしまいます）。
+- **テキスト値の前置きは取り除かれます。**「備考として、…」「備考については…」
+  は内容だけが保存されます。テキスト値の後に別のキーワードが続く場合、次の文の
+  冒頭（「…。最後に」）も含めません。
+- **キーワードが1つ聞き間違えられても、その項目は失われません。** 発話中の
+  ほとんどのキーワードが認識され、1つだけ音の似た別の語になった場合
+  （励磁電流 → 麗児電流、判定 → 犯定）、発音をもとに復元します。これは意図的に
+  厳しくしてあります。発音が同じであること（長いキーワードは1音違いまで）が
+  条件です。長い文には、キーワードに *近い* 普通の語がいくつも含まれるためです
+  （安定 と 判定 など）。
+- **値の中に含まれるキーワードも有効です。** 極性 そのものが聞き間違えられても
+  減極性 が残っていれば（「特定は減極性である…」）、減極性 が保存されます。
+- **保存されなかった内容は通知されます。** 最後に認識された値の後に文が続き、
+  その中にキーワードが見つからない場合（多くは、キーワードが復元できないほど
+  聞き間違えられた項目です）、黙って捨てるのではなく、その文をログに表示します。
+- **音声コマンドは発話の途中でも順番どおりに実行されます。**「巻線抵抗は100
+  です。次の行へ。巻線抵抗は200です。」は、1行を入力し、次の行へ移り、次の行を
+  入力します。ただしコマンドは独立した句である必要があります。他の語の中に
+  埋もれた 次の行（次の行程 や、崩れた認識結果）はコマンドとして扱われず、
+  その旨がログに表示されます。
 
 ### 数値だけでなく言葉も入力する
 
@@ -508,6 +654,12 @@ Excelファイルの該当する列に入力されます。音声認識は
 感じで...）がありますが、既知の語彙と照合すればこの問題を根本的に回避できます。
 「判定としては非常に合格という感じです」と言っても、探しているのは 合格 なので、
 フィラーごと正しく **合格** だけが保存されます。
+
+発音による照合は、2つの値のどちらかを推測で選ぶことはしません。崩れた認識結果が
+複数の想定値に同じくらい近い場合（例：「原極性」は 減極性 にも 加極性 にも同程度に
+しか近くありません）、アプリはこれを *一致なし* として扱います。どちらかの値を
+認識できたかのように書き込むのではなく、整形したテキストをそのまま保存し、確認を
+促すログを表示します。すべての値に共通する断片（「極性」だけ）の場合も同様です。
 
 **自由記述のテキスト**（メモ、名前など、有効な値の固定リストがないもの）の
 場合は、「想定値」を空欄のままにします。するとアプリは一般的なクリーンアップに
@@ -726,9 +878,14 @@ Excelファイルの該当する列に入力されます。音声認識は
 - ID列の日付照合は、年を言わなかった場合は今年とみなします（「7月3日」→ 今年の
   7月3日）— 過去や未来の日付を記録する場合は、年を明示的に言ってください
   （2026年7月3日）。
-- 文字を含む英数字のシリアル番号（例：「SN001」）は、数値として解析されるため、
-  数字部分（001）のみが認識されます — 純粋に数値のIDにはよく機能しますが、
-  文字と数字が混在したシリアル番号にはあまり向きません。
+- **シリアル番号の英字は、騒音下の録音で Whisper が最も聞き間違えやすい部分
+  です。** アプリは認識したまま（「DR90524」）保持し、既存の行であれば数字から
+  正しい行を見つけられますが、*新しい* 行を作成する場合は、聞き間違えた英字が
+  そのままシートに入ります。録音から作成された行のIDは必ず確認してください。
+  数字のみによる照合には、3桁以上の数字と、候補の行がちょうど1つであることが
+  必要です。
+- 先頭にゼロが付いた数字のみのシリアル番号（「00123」）は、数値の 123 として
+  保存されます。
 - **`.voice_config.json` ファイルは、対応する `.xlsx` ファイルの隣に、名前を
   一致させたまま置いておく必要があります。** 設定ファイルなしでスプレッドシートの
   名前を変えたり移動したりすると、アプリは初期設定のキーワード（列名そのもの。
@@ -741,8 +898,29 @@ Excelファイルの該当する列に入力されます。音声認識は
   すべて毎回のプロンプトに入るわけではありませんが、直近に設定したキーワードが
   優先されます。
 
+## 変更後の動作確認
+
+解析処理のコードを変更したら、次を実行してください。
+
+```
+python tests/field_test.py
+```
+
+実際の現場テスト — 騒音のある現場で話した1件の検査記録を、6種類の Whisper
+モデルで書き起こしたもの（聞き間違いもそのまま）— を、アプリの実際の解析処理と
+行の処理に通し、一時的なワークブックの各セルに何が入るかを確認します。あわせて
+各モジュールに組み込まれたチェックも実行します。マイク、音声認識モデル、
+ウィンドウは不要で、数秒で終わります。すべて正常なら最後の行に
+「34 of 34 checks passed」と表示されます。`[FAIL]` の行には、シートに入るはずの
+値と実際に書き込まれた値が表示されます。
+
+音声認識そのもの、ノイズ除去、録音の分割、GUI は対象外です。これらは実際の
+録音で確認する必要があります。
+
 ## ファイル構成
 
+- `tests/field_test.py` — 実際の現場テストの書き起こしから作成した回帰チェック
+  （「変更後の動作確認」を参照）
 - `main.py` — GUIアプリ、エントリーポイント
 - `recorder.py` — プッシュ・トゥ・トークによるマイク録音
 - `audio_file_loader.py` —「録音を読み込み」機能のために、読み込んだ録音
