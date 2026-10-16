@@ -29,3 +29,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.log
+
+# Output of tools/accuracy_test.py
+tools/accuracy_results.txt

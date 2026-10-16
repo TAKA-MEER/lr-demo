@@ -82,6 +82,7 @@ class FakeWhisperModel:
 
     def transcribe(self, audio, **kwargs):
         self.transcribed += 1
+        self.last_kwargs = kwargs
         return iter(()), None
 
 
@@ -503,6 +504,45 @@ def test_model_startup():
     check("GPU present but its libraries are missing: CPU, GPU never touched",
           ([s["device"] for s in started], tr.gpu_problem), (["cpu"], ("gpu_libs_missing", "cudnn_ops64_9.dll")))
 
+    # How a clip is transcribed: hints and audio cleanup.
+    cleaned_with = []
+    real_clean = real_transcriber.clean_audio
+    real_transcriber.clean_audio = lambda audio, sr, reduce_noise_enabled=True: (
+        cleaned_with.append(reduce_noise_enabled) or audio)
+    try:
+        import numpy as np
+        tr, _, _ = _start(model_size="large-v3")
+        tr.transcribe(np.zeros(16000, dtype=np.float32), vocabulary_hint=["巻線抵抗", "備考"],
+                      style_hint="製造番号はTR-90523です。")
+        kwargs = tr.model.last_kwargs
+        check("with a sentence hint: it is the prompt, and the word list goes in as hotwords",
+              (kwargs.get("initial_prompt"), kwargs.get("hotwords")), ("製造番号はTR-90523です。", "巻線抵抗、備考"))
+        tr.transcribe(np.zeros(16000, dtype=np.float32), vocabulary_hint=["巻線抵抗"])
+        kwargs = tr.model.last_kwargs
+        check("without one: the word list is both, as before",
+              (kwargs.get("initial_prompt"), kwargs.get("hotwords")), ("巻線抵抗", "巻線抵抗"))
+        check("spectral noise reduction is off by default (hum filter still runs)", cleaned_with[:2], [False, False])
+        tr, _, _ = _start(model_size="large-v3", noise_reduction=True)
+        tr.transcribe(np.zeros(16000, dtype=np.float32))
+        check("...and can be switched back on", cleaned_with[-1], True)
+    finally:
+        real_transcriber.clean_audio = real_clean
+
+    # The example sentence, built from the open sheet.
+    s = Session([{"日付": datetime.date(2026, 10, 1), "製造番号": "TR-90523", "巻線抵抗(Ω)": 120.0,
+                  "判定": "合格", "備考": "長い備考の文章"}])
+    today = datetime.date.today()
+    check("sentence hint: today's date, latest serial and numbers, valid values; free text by name only",
+          s.app._style_hint(),
+          f"本日の日付は{today.year}年{today.month}月{today.day}日。製造番号はTR-90523です。巻線抵抗は120です。"
+          "極性は減極性、加極性のいずれかです。判定は合格、不合格、要再検査のいずれかです。"
+          "絶縁抵抗、変圧比、耐電圧試験、励磁電流、損失、温度上昇、備考。")
+    s.close()
+    s = Session()
+    check("on an empty sheet it still gives today's date and the valid values",
+          s.app._style_hint().startswith(f"本日の日付は{today.year}年") and "減極性、加極性" in s.app._style_hint(), True)
+    s.close()
+
     # What the app tells the user about it.
     def device_log(transcriber, gpus_visible):
         app = main.App.__new__(main.App)
@@ -576,6 +616,7 @@ def test_model_switch_failure():
         app._loaded_speech_settings = None
         app.transcriber = None
         app.cpu_threads = None
+        app.noise_reduction = False
 
         working = {"model_size": "large-v3", "clean_audio": True, "vad_enabled": True, "use_gpu": False}
         app.speech_settings = dict(working)
@@ -695,7 +736,7 @@ def test_session():
 
     class FakeTranscriber:
         texts = iter(heard)
-        def transcribe(self, audio, vocabulary_hint=None):
+        def transcribe(self, audio, vocabulary_hint=None, style_hint=None):
             return next(self.texts)
 
     class FakeButton:

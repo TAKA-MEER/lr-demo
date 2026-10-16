@@ -361,10 +361,16 @@ across different spreadsheets.
 
 A few things now happen automatically to reduce mishearings:
 
-- **Vocabulary priming**: every time you speak, Whisper is given a hint
-  listing your configured keywords/aliases and the voice commands
-  ("次の行へ", "取り消して", etc.). This measurably helps it pick the
-  right word for domain-specific vocabulary it wouldn't otherwise expect.
+- **Two hints before every clip**: Whisper copies the style of the text
+  it is shown before the audio, so it gets
+  - an **example sentence** built from the open sheet — today's date,
+    the latest serial number and values, and each column's valid values
+    (「本日の日付は2026年10月16日。製造番号はTR-90523です。巻線抵抗は120です。
+    極性は減極性、加極性のいずれかです。…」). This steers formats as well as
+    words: the serial keeps its letters and hyphen, the year comes out
+    right.
+  - the **word list**: your keywords/aliases, valid values, voice
+    commands and the electrical-engineering glossary.
 - **Phonetic fuzzy fallback**: if no keyword is found by exact text match,
   the app compares the *pronunciation* (via hiragana readings) of
   word-like chunks in the transcript against your keywords. If Whisper
@@ -372,13 +378,28 @@ A few things now happen automatically to reduce mishearings:
   "対中" — both "tai...", different kanji), it's still recognized. When
   this happens you'll see a note in the log flagging that a value was
   recovered this way — worth a quick glance to confirm it got it right.
-- **Noise cleanup for noisy sites**: before each clip goes to Whisper, a
+- **Hum filter for noisy sites**: before each clip goes to Whisper, a
   high-pass filter removes low-frequency rumble and electrical mains hum
-  (common near transformers/heavy machinery — 50/60Hz and its harmonics),
-  spectral noise reduction estimates and subtracts steady background
-  noise, and the clip is normalized so quiet speech over a loud
-  background isn't lost. This runs by default; see below to tune or turn
-  parts of it off.
+  (common near transformers/heavy machinery — 50/60Hz and its
+  harmonics), and the clip is normalized so quiet speech over a loud
+  background isn't lost.
+- **No spectral noise reduction** (it used to run too). Measured on the
+  noisy field-test recording, its artifacts hurt Whisper more than the
+  noise did. To switch it back on, add `"noise_reduction": true` to
+  `app_settings.json`.
+
+**Measured** on the 48-second field-test recording (`large-v3` on the
+GPU, scored by `tools/accuracy_test.py` against the spoken script):
+
+| | characters wrong | spreadsheet fields right |
+|---|---|---|
+| previous settings (noise reduction, word list only) | 7.1% | 6 / 8 |
+| current settings (hum filter only, sentence + word list) | 1.8% | 8 / 8 |
+
+To check settings against your own recordings, put a recording in the
+app folder and run `venv\Scripts\python tools\accuracy_test.py`
+(`--reference script.txt` for a recording other than the field test). It
+compares ten setting combinations and the app's current behaviour.
 
 ### Speech Settings
 
@@ -393,10 +414,10 @@ background, so there's a short pause after saving):
   enough and you can tolerate a longer pause after each utterance, try
   `large-v3`. If you need faster responses and are willing to trade some
   accuracy, try `small`.
-- **Filter background hum/noise before transcribing**: the noise-cleanup
-  pipeline described above. On by default — worth trying OFF only if
-  you're in a quiet environment and suspect it's doing more harm than
-  good (rare, but possible on some mic/audio-interface combinations).
+- **Filter low-frequency hum before transcribing**: the hum filter and
+  level adjustment described above. On by default; it made no
+  difference either way on the field-test recording, so it is harmless
+  to leave on.
 - **Trim silence with voice-activity detection**: Whisper's built-in VAD.
   Generally helpful, but since push-to-talk already bounds each clip to
   when you're holding the hotkey, it's optional — try turning it OFF if
@@ -541,7 +562,7 @@ site, as transcribed by six Whisper model sizes, mistakes included —
 through the app's actual parsing and row logic against a temporary
 workbook, and checks what ends up in each cell. It also runs every
 module's built-in checks. It needs no microphone, speech model or
-window and takes a few seconds; the last line reads "69 of 69 checks
+window and takes a few seconds; the last line reads "75 of 75 checks
 passed" (the count grows as checks are added) when all is well. A
 `[FAIL]` line shows what was expected and what happened instead.
 
@@ -565,6 +586,8 @@ splitter or the GUI — those still need a real recording.
   cutting entries at pauses as they come in, backup WAV
 - `session_review.py` — the session transcript file and the review
   window
+- `tools/accuracy_test.py` — compares recognition settings on your own
+  recordings against what was actually said
 - `tools/window_drag_test.py` — diagnostic that finds what makes dragging
   the window lag on a given PC
 - `compute_device.py` — picks CPU threads, checks whether an NVIDIA GPU
@@ -917,22 +940,40 @@ Excelファイルの該当する列に入力されます。音声認識は
 
 聞き間違いを減らすために、いくつかの処理が自動的に行われます。
 
-- **語彙プライミング**：話すたびに、設定したキーワード／別名と音声コマンド
-  （「次の行へ」「取り消して」など）を列挙したヒントが Whisper に与えられます。
-  これにより、本来なら想定されない専門用語について正しい単語を選びやすくなる
-  効果が、はっきりと得られます。
+- **各クリップの前に2種類のヒント**：Whisper は音声の前に示された文章の書き方を
+  まねるため、次の2つを与えます。
+  - 開いているシートから作る **例文** — 今日の日付、最新の製造番号と値、各列の
+    有効な値（「本日の日付は2026年10月16日。製造番号はTR-90523です。巻線抵抗は
+    120です。極性は減極性、加極性のいずれかです。…」）。単語だけでなく書式も
+    そろいます。製造番号は英字とハイフンを保ち、年も正しく出ます。
+  - **単語リスト**：キーワード／別名、有効な値、音声コマンド、電気工学の用語集。
 - **音（発音）によるあいまい照合のフォールバック**：完全一致のテキスト照合で
   キーワードが見つからない場合、アプリは文字起こし中の単語らしいまとまりの
   *発音*（ひらがな読み）をキーワードと比較します。Whisper が違う単語でも似た
   発音の語を書いた場合（例：「体重」を「対中」と間違える — どちらも「たい...」で
   漢字が違う）でも、認識されます。この場合、値がこの方法で復元されたことを知らせる
   メモがログに表示されるので、正しく取れているか一目で確認するとよいでしょう。
-- **騒がしい現場向けのノイズ除去**：各クリップが Whisper に渡される前に、
+- **騒がしい現場向けのハムフィルター**：各クリップが Whisper に渡される前に、
   ハイパスフィルターが低周波のうなりや電源のハム音（変圧器・重機の近くでよく
-  ある 50/60Hz とその高調波）を除去し、スペクトルノイズ低減が定常的な背景
-  ノイズを推定して差し引き、さらにクリップを正規化して、大きな背景音に対して
-  小さな声が埋もれないようにします。これは初期状態で有効です。調整や一部を
-  無効にする方法は下記を参照してください。
+  ある 50/60Hz とその高調波）を除去し、クリップを正規化して、大きな背景音に
+  対して小さな声が埋もれないようにします。
+- **スペクトルノイズ低減は使いません**（以前は実行していました）。騒音下の
+  現場テスト録音で測定したところ、その処理による歪みのほうが、ノイズそのものより
+  Whisper の認識を悪化させていました。再び有効にするには、`app_settings.json` に
+  `"noise_reduction": true` を追加してください。
+
+**測定結果**（48秒の現場テスト録音、GPU 上の `large-v3`、`tools/accuracy_test.py`
+で読み上げ原稿と比較）：
+
+| | 文字の誤り | 正しく入力された項目 |
+|---|---|---|
+| 以前の設定（ノイズ低減あり、単語リストのみ） | 7.1% | 6 / 8 |
+| 現在の設定（ハムフィルターのみ、例文＋単語リスト） | 1.8% | 8 / 8 |
+
+自分の録音で設定を確認するには、録音をアプリのフォルダーに置いて
+`venv\Scripts\python tools\accuracy_test.py` を実行してください（現場テスト以外の
+録音では `--reference 原稿.txt` を指定）。10通りの設定の組み合わせと、アプリの
+現在の動作を比較します。
 
 ### 音声認識設定
 
@@ -946,11 +987,9 @@ Excelファイルの該当する列に入力されます。音声認識は
   初期設定です。精度がまだ十分でなく、発話ごとの待ち時間が長くなっても許容
   できる場合は `large-v3` を試してください。より速い応答が必要で、多少の精度を
   犠牲にしてもよい場合は `small` を試してください。
-- **文字起こし前に背景のハム音／ノイズをフィルターする**：上で説明したノイズ
-  除去パイプラインです。初期状態で有効です — 静かな環境にいて、これが役立つ
-  どころか悪影響を与えていると疑われる場合にのみ、OFF を試す価値があります
-  （まれですが、一部のマイク／オーディオインターフェースの組み合わせで
-  起こり得ます）。
+- **文字起こし前に低周波のハム音を除去する**：上で説明したハムフィルターと
+  音量調整です。初期状態で有効です。現場テスト録音ではどちらでも結果は同じ
+  だったので、オンのままで問題ありません。
 - **音声区間検出（VAD）で無音を除去する**：Whisper 内蔵の VAD です。一般的には
   役立ちますが、プッシュ・トゥ・トークは各クリップをホットキーを押している間に
   すでに区切っているため、これは任意です — 発話の一番最初や最後の単語が
@@ -1091,7 +1130,7 @@ python tests/field_test.py
 行の処理に通し、一時的なワークブックの各セルに何が入るかを確認します。あわせて
 各モジュールに組み込まれたチェックも実行します。マイク、音声認識モデル、
 ウィンドウは不要で、数秒で終わります。すべて正常なら最後の行に
-「69 of 69 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
+「75 of 75 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
 値と実際に書き込まれた値が表示されます。
 
 音声認識そのもの、ノイズ除去、録音の分割、GUI は対象外です。これらは実際の
@@ -1112,6 +1151,7 @@ python tests/field_test.py
 - `transcriber.py` — オフラインの音声認識（faster-whisper、日本語）
 - `session_recorder.py` — ハンズフリーのセッション：連続した聞き取り、間での発話の区切り、バックアップ WAV
 - `session_review.py` — セッションの書き起こしファイルと確認ウィンドウ
+- `tools/accuracy_test.py` — 自分の録音で、認識設定を読み上げ原稿と比べて評価するツール
 - `tools/window_drag_test.py` — ウィンドウのドラッグが重くなる原因を切り分ける診断ツール
 - `compute_device.py` — CPU スレッド数の決定、NVIDIA GPU を安全に使えるかの
   確認、新しいモデル名の対応付け

@@ -163,6 +163,9 @@ class App:
         # Optional override in app_settings.json for the number of CPU
         # threads the speech model uses; normally chosen automatically.
         self.cpu_threads = settings.get("cpu_threads") or None
+        # Spectral noise reduction is off unless "noise_reduction": true is
+        # in app_settings.json — see Transcriber for why.
+        self.noise_reduction = settings.get("noise_reduction", False) is True
         # Hands-free session (see _toggle_session): time limit, whether
         # to beep after each entry, and the session currently running.
         try:
@@ -434,6 +437,7 @@ class App:
                 vad_enabled=requested["vad_enabled"],
                 use_gpu=use_gpu,
                 cpu_threads=self.cpu_threads,
+                noise_reduction=self.noise_reduction,
             )
             self._loaded_speech_settings = requested
             self._set_status("idle")
@@ -570,6 +574,60 @@ class App:
         ttk.Button(win, text=t("save"), command=save_and_reload).pack(pady=15)
 
     # ---------------- file handling ----------------
+
+    def _hints(self):
+        """Both kinds of hint the speech model gets — see
+        Transcriber.transcribe."""
+        return {"vocabulary_hint": self._vocabulary_hint(), "style_hint": self._style_hint()}
+
+    def _style_hint(self):
+        """
+        An example sentence in the style of a spoken record, built from the
+        open sheet, e.g.
+
+            本日の日付は2026年10月16日。製造番号はTR-90523です。巻線抵抗は120です。
+            極性は減極性、加極性のいずれかです。…備考、耐電圧試験。
+
+        Today's date (so the year comes out right), the latest value of each
+        column (so serial numbers keep their letters and hyphen), and the
+        valid values of each fixed-vocabulary column. None if no sheet is
+        open.
+        """
+        if not self.excel:
+            return None
+        today = datetime.date.today()
+        today_text = f"{today.year}年{today.month}月{today.day}日"
+        sentences, names_only = [], []
+        for column in sorted(self.excel.headers, key=self.excel.headers.get):
+            name = (self.aliases.get(column) or [_default_alias(column)])[0]
+            expected = self.expected_values.get(column)
+            if expected:
+                sentences.append(f"{name}は{'、'.join(expected)}のいずれかです。")
+                continue
+            latest = self._latest_value(column)
+            if isinstance(latest, (datetime.date, datetime.datetime)) or (latest is None and "日付" in name):
+                sentences.append(f"本日の{name}は{today_text}。" if "日付" in name else f"{name}は{today_text}。")
+            elif latest is None or column in self.excel.text_columns:
+                names_only.append(name)
+            else:
+                sentences.append(f"{name}は{self._format_id(latest)}です。")
+        hint = "".join(sentences)
+        if names_only:
+            hint += "、".join(names_only) + "。"
+        return hint or None
+
+    def _latest_value(self, column, max_rows=300):
+        """The most recent non-empty value in a column (searching up from
+        the bottom of the sheet), or None."""
+        col_idx = self.excel.headers.get(column)
+        ws = self.excel.ws
+        if col_idx is None:
+            return None
+        for r in range(ws.max_row, max(1, ws.max_row - max_rows), -1):
+            value = ws.cell(row=r, column=col_idx).value
+            if value not in (None, ""):
+                return value
+        return None
 
     def _vocabulary_hint(self):
         """Words to prime Whisper with, in priority order (the prompt is
@@ -953,7 +1011,7 @@ class App:
 
         started = time.perf_counter()
         try:
-            text = self.transcriber.transcribe(audio, vocabulary_hint=self._vocabulary_hint())
+            text = self.transcriber.transcribe(audio, **self._hints())
         except Exception as e:
             self._log(t("transcription_error", error=str(e)))
             self._set_status("idle")
@@ -1100,7 +1158,7 @@ class App:
             self._log(t("model_not_loaded"))
             return None
         try:
-            text = transcriber.transcribe(audio, vocabulary_hint=self._vocabulary_hint()).strip()
+            text = transcriber.transcribe(audio, **self._hints()).strip()
         except Exception as e:
             self._log(t("transcription_error", error=str(e)))
             return None
@@ -1232,7 +1290,7 @@ class App:
         for i, (start, end, chunk) in enumerate(segments):
             self._set_status("importing_progress", current=i + 1, total=total)
             try:
-                text = self.transcriber.transcribe(chunk, vocabulary_hint=self._vocabulary_hint())
+                text = self.transcriber.transcribe(chunk, **self._hints())
             except Exception as e:
                 self._log(t("import_segment_error", index=i + 1, error=str(e)))
                 skipped += 1

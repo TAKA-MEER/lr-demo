@@ -27,6 +27,8 @@ from compute_device import (
 # ~500+ character prompt) is well understood and this still leaves a wide
 # safety margin.
 MAX_PROMPT_CHARS = 140
+# The example-sentence hint (see transcribe) gets the same treatment.
+MAX_STYLE_CHARS = 180
 
 
 def _build_prompt(vocabulary_hint, max_chars=MAX_PROMPT_CHARS):
@@ -55,7 +57,7 @@ class Transcriber:
     def __init__(
         self, model_size="medium", language="ja",
         clean_audio_enabled=True, vad_enabled=True,
-        use_gpu=False, cpu_threads=None,
+        use_gpu=False, cpu_threads=None, noise_reduction=False,
     ):
         """
         model_size: "tiny", "base", "small", "medium", "large-v3",
@@ -77,6 +79,12 @@ class Transcriber:
         cpu_threads: threads to use on the CPU. None = pick for this PC
                   (the engine's own default is only 4, whatever the core
                   count).
+        noise_reduction: also run spectral noise reduction when cleaning
+                  audio. Off by default: on the noisy field-test recording
+                  it roughly tripled the recognition errors (7.1% of
+                  characters wrong vs 1.8% — tools/accuracy_test.py); its
+                  artifacts hurt Whisper more than the noise itself does.
+                  The hum filter and level adjustment still run.
         language: ISO code Whisper should assume, e.g. "ja" for Japanese.
                   Pinning this (instead of auto-detect) improves accuracy
                   and speed for short push-to-talk clips.
@@ -95,6 +103,7 @@ class Transcriber:
         self.language = language
         self.clean_audio_enabled = clean_audio_enabled
         self.vad_enabled = vad_enabled
+        self.noise_reduction = noise_reduction
 
         model_name = resolve_model_name(model_size)
         self.model = None
@@ -141,7 +150,7 @@ class Transcriber:
                 last_error = e
         self.gpu_problem = ("gpu_failed", str(last_error))
 
-    def transcribe(self, audio_float32, sample_rate=16000, vocabulary_hint=None):
+    def transcribe(self, audio_float32, sample_rate=16000, vocabulary_hint=None, style_hint=None):
         """
         audio_float32: 1D numpy array, mono, float32, values in [-1, 1]
         vocabulary_hint: optional list of words/phrases Whisper should be
@@ -149,12 +158,26 @@ class Transcriber:
                           and voice commands), most important first. Only
                           as much of this as safely fits in the model's
                           context window is actually used.
+        style_hint: optional example sentence in the style of what will be
+                          said ("本日の日付は…。製造番号はTR-90523です。…").
+                          Whisper copies the style of the text before the
+                          audio, so this steers formats (TR-90524 with its
+                          hyphen, the current year) as well as words.
+                          When given it becomes the prompt and the word
+                          list goes in as hotwords; on the field-test
+                          recording that combination was the best of ten
+                          tried (8/8 fields, against 6/8 with the word
+                          list alone — tools/accuracy_test.py).
         Returns the transcribed text as a string.
         """
         if self.clean_audio_enabled:
-            audio_float32 = clean_audio(audio_float32, sr=sample_rate)
+            audio_float32 = clean_audio(audio_float32, sr=sample_rate,
+                                        reduce_noise_enabled=self.noise_reduction)
 
-        prompt = _build_prompt(vocabulary_hint)
+        word_prompt = _build_prompt(vocabulary_hint)
+        style = (style_hint or "").strip()[:MAX_STYLE_CHARS] or None
+        prompt = style or word_prompt
+        hotwords = word_prompt or prompt
 
         base_kwargs = dict(
             language=self.language,
@@ -174,7 +197,7 @@ class Transcriber:
                     # toward these words without it leaking into the
                     # output text. Fall back gracefully if the installed
                     # version doesn't support it.
-                    segments, _info = self.model.transcribe(audio_float32, hotwords=prompt, **kwargs)
+                    segments, _info = self.model.transcribe(audio_float32, hotwords=hotwords, **kwargs)
                 except TypeError:
                     segments, _info = self.model.transcribe(audio_float32, **kwargs)
             else:
