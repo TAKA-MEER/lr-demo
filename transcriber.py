@@ -9,8 +9,12 @@ Uses a multilingual model (not the .en-only ones) since it needs to
 understand Japanese.
 """
 
+import numpy as np
 from faster_whisper import WhisperModel
 from audio_preprocess import clean_audio
+from compute_device import (
+    default_cpu_threads, resolve_model_name, gpu_status, GPU_OK,
+)
 
 # Whisper's decoder has a fixed 448-token context window shared between the
 # prompt and the actual transcription output. A long vocabulary-hint prompt
@@ -49,21 +53,30 @@ def _build_prompt(vocabulary_hint, max_chars=MAX_PROMPT_CHARS):
 
 class Transcriber:
     def __init__(
-        self, model_size="medium", device="cpu", compute_type="int8", language="ja",
+        self, model_size="medium", language="ja",
         clean_audio_enabled=True, vad_enabled=True,
+        use_gpu=False, cpu_threads=None,
     ):
         """
-        model_size: "tiny", "base", "small", "medium", "large-v3", etc.
-                    (multilingual — do NOT use the ".en" variants, they
-                    can't do Japanese). Bigger = more accurate but slower.
-                    "medium" is the default: noticeably more accurate than
-                    "small" for Japanese technical vocabulary, especially
-                    in noisy conditions, at the cost of higher per-clip
-                    latency (still fine for push-to-talk on a reasonable
-                    CPU). "large-v3" is the most accurate if your machine
-                    can handle it, but is considerably slower on CPU.
-        device: "cpu" or "cuda" (if you have an NVIDIA GPU + CUDA installed)
-        compute_type: "int8" is fastest on CPU with minimal accuracy loss
+        model_size: "tiny", "base", "small", "medium", "large-v3",
+                    "large-v3-turbo", etc. (multilingual — do NOT use the
+                    ".en" variants, they can't do Japanese). Bigger = more
+                    accurate but slower. "medium" is the default:
+                    noticeably more accurate than "small" for Japanese
+                    technical vocabulary, especially in noisy conditions,
+                    at the cost of higher per-clip latency (still fine for
+                    push-to-talk on a reasonable CPU). "large-v3" is the
+                    most accurate, but is considerably slower on CPU.
+                    "large-v3-turbo" is large-v3 with a much smaller
+                    decoder: several times faster, slightly less accurate.
+        use_gpu: run on an NVIDIA GPU if this PC has one that is ready to
+                  use (see compute_device.gpu_status) — the same model,
+                  many times faster. Falls back to the CPU, and says why
+                  in self.gpu_problem, if it isn't or if starting on it
+                  fails.
+        cpu_threads: threads to use on the CPU. None = pick for this PC
+                  (the engine's own default is only 4, whatever the core
+                  count).
         language: ISO code Whisper should assume, e.g. "ja" for Japanese.
                   Pinning this (instead of auto-detect) improves accuracy
                   and speed for short push-to-talk clips.
@@ -79,10 +92,54 @@ class Transcriber:
                   misclassifying noisy speech as silence and trimming
                   real words at a noisy site.
         """
-        self.model = WhisperModel(model_size, device=device, compute_type=compute_type)
         self.language = language
         self.clean_audio_enabled = clean_audio_enabled
         self.vad_enabled = vad_enabled
+
+        model_name = resolve_model_name(model_size)
+        self.model = None
+        self.device = "cpu"       # what the model actually ended up on
+        self.cpu_threads = None   # set when it's on the CPU
+        self.gpu_problem = None   # (reason, detail) if the GPU was asked for but not used
+
+        if use_gpu:
+            status, missing = gpu_status()
+            if status != GPU_OK:
+                self.gpu_problem = (status, ", ".join(missing))
+            else:
+                self._load_on_gpu(model_name)
+
+        if self.model is None:
+            self.cpu_threads = cpu_threads or default_cpu_threads()
+            # int8 is the fastest way to run on a CPU, with minimal
+            # accuracy loss.
+            self.model = WhisperModel(
+                model_name, device="cpu", compute_type="int8", cpu_threads=self.cpu_threads,
+            )
+
+    def _load_on_gpu(self, model_name):
+        """Loads the model on the GPU and runs one second of silence
+        through it, so that any problem with the GPU or its libraries
+        shows up now — where it can be handled by falling back to the CPU
+        — rather than in the middle of someone's recording. float16 is
+        the GPU's fast path; int8_float16 needs less video memory and is
+        tried if that doesn't fit."""
+        last_error = None
+        for compute_type in ("float16", "int8_float16"):
+            try:
+                model = WhisperModel(model_name, device="cuda", compute_type=compute_type)
+                segments, _info = model.transcribe(
+                    np.zeros(16000, dtype=np.float32), language=self.language,
+                    beam_size=1, vad_filter=False, condition_on_previous_text=False,
+                )
+                for _segment in segments:
+                    pass
+                self.model = model
+                self.device = "cuda"
+                return
+            except Exception as e:
+                last_error = e
+        self.gpu_problem = ("gpu_failed", str(last_error))
 
     def transcribe(self, audio_float32, sample_rate=16000, vocabulary_hint=None):
         """

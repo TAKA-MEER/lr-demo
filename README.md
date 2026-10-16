@@ -215,6 +215,54 @@ used to mistake that second occurrence for a fresh trigger and split one
 entry into two garbled fragments. That's fixed: a keyword's own value is
 no longer mistaken for a repeat of the keyword itself.
 
+### Hands-free session (no hotkey to hold)
+
+Click **"● Start session"** (bottom right) and just talk — no hotkey.
+The app listens continuously, cuts what you say into entries at pauses
+(about 1.2 seconds, the same rule as importing a recording), and
+recognizes each entry in the background while it keeps listening.
+Click **"■ Stop session"** to end it; it also ends by itself after the
+time limit (30 minutes by default — set it in Speech Settings).
+
+**Nothing is written to the sheet during a session.** Each entry
+appears in the log exactly as it was heard, with a short preview of
+what it would write and any warnings, e.g.
+
+    [3:12] 製造番号はTR-90524です。巻線抵抗は100です   →  [製造番号=TR-90524]  巻線抵抗=100
+    [3:20] えーと   →  (nothing to write)
+
+so you can see on site whether it's understanding you. When the session
+ends, the **review window** opens:
+
+- every entry, ticked, with what it will write; yellow lines need a look
+  (nothing recognized, or a warning such as an ambiguous value)
+- click ☑ to leave an entry out; double-click a transcription to correct
+  a misheard word — the preview follows, and the original stays visible
+  below the list
+- select a line and press **▶ Play** to hear that piece of the recording
+- **Apply** writes the ticked entries, in the order they were spoken
+  (new rows are created automatically, as with an imported recording);
+  applied lines are greyed out and can't be applied twice
+
+**Kept for every session**, in a `voice_sessions` folder next to the
+spreadsheet:
+
+- the backup recording (`.wav`, about 55 MB per 30 minutes)
+- the transcript (`.transcript.jsonl`) — every entry exactly as heard,
+  with its position in the recording. The app never edits it;
+  corrections made in the review window are not written back.
+
+**"Review transcript..."** (bottom right) opens a saved transcript in
+the same review window — to apply a session later, or to re-process it
+after changing keywords or expected values, without recognizing the
+audio again.
+
+Also: a short tone after each entry (high when it would write
+something, low when no keyword was heard; `"session_beeps": false` in
+`app_settings.json` turns it off). Push-to-talk is unchanged and still
+writes immediately; the hotkey is ignored while a session is running.
+"Import Recording" is unchanged too and also writes immediately.
+
 ### Importing a full recording (not just live push-to-talk)
 
 If you'd rather record a whole inspection session on a phone or recorder
@@ -339,7 +387,7 @@ code — changes take effect immediately (the model reloads in the
 background, so there's a short pause after saving):
 
 - **Model size**: `tiny` / `base` / `small` / `medium` (default) /
-  `large-v3`. Bigger models are meaningfully more accurate — especially
+  `large-v3-turbo` / `large-v3`. Bigger models are meaningfully more accurate — especially
   on noisy audio and technical vocabulary — but slower per clip.
   `medium` is a good default balance; if accuracy is still not good
   enough and you can tolerate a longer pause after each utterance, try
@@ -353,6 +401,41 @@ background, so there's a short pause after saving):
   Generally helpful, but since push-to-talk already bounds each clip to
   when you're holding the hotkey, it's optional — try turning it OFF if
   words at the very start or end of what you say keep getting cut off.
+- **Use the NVIDIA graphics card (GPU)**: see the next section.
+
+### Making recognition faster
+
+The log shows how long every clip took ("Recognized 12.0s of audio in
+9.4s"), and what the model is running on when it loads, so you can see
+what each of these does on your own PC and recordings.
+
+- **CPU threads — automatic.** The speech engine uses only 4 threads
+  unless told otherwise, however many cores the PC has. The app now
+  gives it about one per physical core (4 to 8). Same model, same
+  output, no setting to change. To pick the number yourself, add
+  `"cpu_threads": 6` (for example) to `app_settings.json`.
+- **NVIDIA GPU — the way to keep `large-v3` and make it fast.** The same
+  model runs many times faster on an NVIDIA graphics card. Tick **"Use
+  the NVIDIA graphics card (GPU)"** in Speech Settings. It needs two
+  NVIDIA libraries that aren't installed by default (about 1.3 GB to
+  download); with the app closed, run this once in the app's folder:
+
+  ```
+  venv\Scripts\pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
+  ```
+
+  The app checks the card, its driver and those libraries before using
+  the GPU. If anything is missing it stays on the CPU and the log says
+  what is missing; if the PC has an NVIDIA card and the option is off,
+  the log points that out. Should starting on the GPU ever close the
+  app outright, the option is switched off automatically on the next
+  start.
+- **`large-v3-turbo` — faster on any PC, slightly less accurate.** This
+  is `large-v3` with its decoder cut from 32 layers to 4. It is several
+  times faster than `large-v3` and normally more accurate than
+  `medium`, but it is not identical to `large-v3` — compare the two on
+  one of your own noisy recordings before relying on it. It is
+  downloaded (about 1.6 GB) the first time you select it.
 
 ### Other things worth trying
 
@@ -403,6 +486,13 @@ background, so there's a short pause after saving):
   releasing the hotkey). Entries said with no pause between them may get
   merged into one, and a long pause mid-entry (trailing off mid-sentence)
   could split one entry into two.
+- **A very large window drags sluggishly.** Tk (the GUI toolkit) gets
+  slower to move a window the bigger it is — the theme and text size
+  hardly matter. The app therefore opens just big enough for its
+  contents and then remembers the size you leave it at; if you enlarge
+  it a lot and dragging starts to lag, make it smaller again (or
+  maximize it, which avoids dragging altogether).
+  `tools/window_drag_test.py` measures this on a given PC.
 - The `keyboard` library's global hotkey hook works best run as
   Administrator on Windows; without it, the hotkey may only work while the
   app window is focused.
@@ -451,9 +541,9 @@ site, as transcribed by six Whisper model sizes, mistakes included —
 through the app's actual parsing and row logic against a temporary
 workbook, and checks what ends up in each cell. It also runs every
 module's built-in checks. It needs no microphone, speech model or
-window and takes a few seconds; the last line reads "34 of 34 checks
-passed" when all is well. A `[FAIL]` line shows what was expected in the
-sheet and what was written instead.
+window and takes a few seconds; the last line reads "69 of 69 checks
+passed" (the count grows as checks are added) when all is well. A
+`[FAIL]` line shows what was expected and what happened instead.
 
 It does not test speech recognition itself, audio cleanup, the recording
 splitter or the GUI — those still need a real recording.
@@ -471,6 +561,14 @@ splitter or the GUI — those still need a real recording.
 - `audio_preprocess.py` — noise cleanup (hum filter, spectral noise
   reduction, normalization) applied before transcription
 - `transcriber.py` — offline speech-to-text (faster-whisper, Japanese)
+- `session_recorder.py` — hands-free session: continuous listening,
+  cutting entries at pauses as they come in, backup WAV
+- `session_review.py` — the session transcript file and the review
+  window
+- `tools/window_drag_test.py` — diagnostic that finds what makes dragging
+  the window lag on a given PC
+- `compute_device.py` — picks CPU threads, checks whether an NVIDIA GPU
+  is safe to use, and maps newer model names
 - `keyword_matcher.py` — matches spoken keywords to Excel columns, plus a
   phonetic fuzzy-matching fallback for mishearings
 - `phonetics.py` — shared hiragana-reading/edit-distance helpers used by
@@ -687,6 +785,48 @@ Excelファイルの該当する列に入力されます。音声認識は
 崩れた断片に分割してしまっていました。これは修正済みで、キーワード自身の値が
 キーワードの繰り返しと誤認されることはなくなりました。
 
+### ハンズフリーのセッション（ホットキーを押し続けなくてよい）
+
+右下の **「● セッション開始」** をクリックして、そのまま話してください。
+ホットキーは不要です。アプリは聞き取りを続け、間（約1.2秒。録音の読み込みと同じ
+基準）で発話を区切り、聞き取りを続けたまま各発話をバックグラウンドで認識します。
+**「■ セッション終了」** で終了します。制限時間（初期設定30分。音声認識設定で
+変更可能）に達した場合も自動的に終了します。
+
+**セッション中は、シートに何も書き込まれません。** 各発話は聞き取ったとおりに
+ログに表示され、書き込まれる内容の短いプレビューと注意点が添えられます。例：
+
+    [3:12] 製造番号はTR-90524です。巻線抵抗は100です   →  [製造番号=TR-90524]  巻線抵抗=100
+    [3:20] えーと   →  （書き込みなし）
+
+そのため、正しく聞き取れているかを現場で確認できます。セッションが終わると
+**確認ウィンドウ** が開きます：
+
+- すべての発話がチェックされた状態で、書き込む内容とともに並びます。黄色の行は
+  確認が必要です（何も認識されなかった、または値があいまいなどの注意がある）
+- ☑ をクリックするとその発話を除外できます。書き起こしをダブルクリックすると
+  聞き間違いを修正でき、プレビューも更新されます（元の内容は一覧の下に表示）
+- 行を選んで **▶ 再生** を押すと、その部分の録音を聞けます
+- **適用** で、チェックした発話を話した順に書き込みます（録音の読み込みと同様に、
+  新しい行は自動的に作成されます）。適用した行は灰色になり、二重には適用されません
+
+**各セッションで保存されるもの**（スプレッドシートと同じ場所の `voice_sessions`
+フォルダー）：
+
+- バックアップ録音（`.wav`、30分で約 55 MB）
+- 書き起こし（`.transcript.jsonl`）— すべての発話を聞き取ったまま、録音内の位置と
+  ともに保存します。アプリがこのファイルを編集することはなく、確認ウィンドウでの
+  修正も書き戻されません。
+
+右下の **「書き起こしを確認...」** で、保存した書き起こしを同じ確認ウィンドウで
+開けます。セッションを後から適用したり、キーワードや想定値を変更した後に、音声を
+認識し直さずに再処理したりできます。
+
+そのほか：各発話の後に短い音が鳴ります（書き込む内容があれば高い音、キーワードが
+聞き取れなければ低い音。`app_settings.json` に `"session_beeps": false` を追加すると
+オフ）。プッシュ・トゥ・トークは従来どおりで、すぐに書き込みます。セッション中は
+ホットキーが無視されます。「録音を読み込み」も従来どおり、すぐに書き込みます。
+
 ### 録音全体の読み込み（リアルタイムのプッシュ・トゥ・トークだけでなく）
 
 現場を歩きながらスマートフォンやレコーダーで点検作業全体を録音し（多くの項目を
@@ -801,7 +941,7 @@ Excelファイルの該当する列に入力されます。音声認識は
 短い待ち時間があります）：
 
 - **モデルサイズ**：`tiny` / `base` / `small` / `medium`（初期設定）/
-  `large-v3`。大きいモデルは — 特に騒がしい音声や専門用語で — 明確に精度が高く
+  `large-v3-turbo` / `large-v3`。大きいモデルは — 特に騒がしい音声や専門用語で — 明確に精度が高く
   なりますが、1クリップあたりの処理は遅くなります。`medium` はバランスの良い
   初期設定です。精度がまだ十分でなく、発話ごとの待ち時間が長くなっても許容
   できる場合は `large-v3` を試してください。より速い応答が必要で、多少の精度を
@@ -815,6 +955,40 @@ Excelファイルの該当する列に入力されます。音声認識は
   役立ちますが、プッシュ・トゥ・トークは各クリップをホットキーを押している間に
   すでに区切っているため、これは任意です — 発話の一番最初や最後の単語が
   切れてしまう場合は OFF を試してください。
+- **NVIDIA グラフィックカード（GPU）を使用する**：次の節を参照してください。
+
+### 認識を速くする
+
+ログには、クリップごとの所要時間（「12.0秒の音声を9.4秒で認識しました」）と、
+モデルの読み込み時に何で実行しているかが表示されます。以下の各項目が自分の PC と
+録音でどれだけ効くかを確認できます。
+
+- **CPU スレッド数 — 自動。** 音声認識エンジンは、PC のコア数にかかわらず、指定が
+  なければ4スレッドしか使いません。アプリは物理コア1つにつきおよそ1スレッド
+  （4〜8）を割り当てるようになりました。モデルも出力も同じで、設定の変更は
+  不要です。自分で指定したい場合は、`app_settings.json` に `"cpu_threads": 6`
+  のように追加してください。
+- **NVIDIA GPU — `large-v3` のまま速くする方法。** 同じモデルが NVIDIA
+  グラフィックカード上では何倍も速く動作します。音声認識設定で **「NVIDIA
+  グラフィックカード（GPU）があれば使用する」** にチェックを入れてください。
+  標準ではインストールされていない2つの NVIDIA ライブラリが必要です
+  （ダウンロードは約 1.3 GB）。アプリを終了した状態で、アプリのフォルダーで
+  次を1回実行してください。
+
+  ```
+  venv\Scripts\pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
+  ```
+
+  アプリは GPU を使う前に、カード、ドライバー、これらのライブラリを確認します。
+  何かが不足している場合は CPU のまま動作し、不足しているものをログに表示します。
+  PC に NVIDIA カードがあるのにこの設定がオフの場合も、ログで知らせます。万一
+  GPU での起動中にアプリごと終了してしまった場合は、次回起動時にこの設定が
+  自動的にオフになります。
+- **`large-v3-turbo` — どの PC でも速く、精度はわずかに下がる。** `large-v3` の
+  デコーダーを32層から4層に減らしたモデルです。`large-v3` より数倍速く、通常は
+  `medium` より高精度ですが、`large-v3` と同一ではありません。頼る前に、実際の
+  騒音下の録音で両者を比較してください。初めて選択したときにダウンロード
+  されます（約 1.6 GB）。
 
 ### その他の試す価値があること
 
@@ -864,6 +1038,12 @@ Excelファイルの該当する列に入力されます。音声認識は
   同様に）。間を置かずに続けて言った項目は1つに結合されることがあり、項目の
   途中で長い間（文の途中で言いよどむ）を置くと、1つの項目が2つに分割される
   ことがあります。
+- **ウィンドウが非常に大きいと、ドラッグが重くなります。** Tk（GUI ツールキット）は、
+  ウィンドウが大きいほど移動が遅くなります（テーマや文字サイズはほとんど影響
+  しません）。そのためアプリは、内容が収まるだけの大きさで開き、その後は閉じた
+  ときの大きさを記憶します。大きく広げてドラッグが重くなった場合は、小さく
+  戻してください（最大化すればドラッグ自体が不要になります）。
+  `tools/window_drag_test.py` で、その PC での状況を測定できます。
 - `keyboard` ライブラリのグローバルホットキーのフックは、Windows では管理者
   として実行したときに最もよく機能します。そうでない場合、ホットキーはアプリ
   ウィンドウがアクティブなときにしか効かないことがあります。
@@ -911,7 +1091,7 @@ python tests/field_test.py
 行の処理に通し、一時的なワークブックの各セルに何が入るかを確認します。あわせて
 各モジュールに組み込まれたチェックも実行します。マイク、音声認識モデル、
 ウィンドウは不要で、数秒で終わります。すべて正常なら最後の行に
-「34 of 34 checks passed」と表示されます。`[FAIL]` の行には、シートに入るはずの
+「69 of 69 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
 値と実際に書き込まれた値が表示されます。
 
 音声認識そのもの、ノイズ除去、録音の分割、GUI は対象外です。これらは実際の
@@ -930,6 +1110,11 @@ python tests/field_test.py
 - `audio_preprocess.py` — 文字起こし前に適用するノイズ除去（ハムフィルター、
   スペクトルノイズ低減、正規化）
 - `transcriber.py` — オフラインの音声認識（faster-whisper、日本語）
+- `session_recorder.py` — ハンズフリーのセッション：連続した聞き取り、間での発話の区切り、バックアップ WAV
+- `session_review.py` — セッションの書き起こしファイルと確認ウィンドウ
+- `tools/window_drag_test.py` — ウィンドウのドラッグが重くなる原因を切り分ける診断ツール
+- `compute_device.py` — CPU スレッド数の決定、NVIDIA GPU を安全に使えるかの
+  確認、新しいモデル名の対応付け
 - `keyword_matcher.py` — 発話キーワードを Excel の列に照合する。加えて、聞き
   間違いに対する音（発音）ベースのあいまい照合のフォールバックも行う
 - `phonetics.py` — キーワードのあいまい照合と想定値の照合の両方で使う、ひらがな

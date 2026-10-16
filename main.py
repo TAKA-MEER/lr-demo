@@ -22,6 +22,7 @@ import sys
 import queue
 import re
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 import tkinter.font as tkfont
@@ -40,6 +41,7 @@ from text_parser import parse_text_value, trim_lead_in
 from expected_values import match_expected_value, match_expected_value_at_keyword
 from recorder import PushToTalkRecorder
 from transcriber import Transcriber
+from compute_device import GPU_LIBS_MISSING, GPU_NONE, gpu_install_command, nvidia_gpu_count
 import presets
 
 try:
@@ -49,10 +51,15 @@ except ImportError:
     SV_TTK_AVAILABLE = False
 from audio_file_loader import load_audio_file, SUPPORTED_EXTENSIONS
 from audio_segmenter import segment_recording
+from session_recorder import ListeningSession
+from session_review import (
+    ReviewWindow, TranscriptWriter, format_offset, load_transcript, transcript_path_for,
+)
 
 DEFAULT_HOTKEY = "`"
 DEFAULT_MODEL_SIZE = "medium"
 DEFAULT_LANGUAGE = "ja"  # speech-recognition language (separate from GUI language)
+AUDIO_SAMPLE_RATE = 16000  # what the recorder and the file loader both produce
 JP_FONT = ("Yu Gothic UI", 11)
 
 # Extra font enlargement applied on top of any DPI scaling. Bump this if the
@@ -151,7 +158,39 @@ class App:
             "model_size": settings.get("model_size", DEFAULT_MODEL_SIZE),
             "clean_audio": settings.get("clean_audio", True),
             "vad_enabled": settings.get("vad_enabled", True),
+            "use_gpu": bool(settings.get("use_gpu", False)),
         }
+        # Optional override in app_settings.json for the number of CPU
+        # threads the speech model uses; normally chosen automatically.
+        self.cpu_threads = settings.get("cpu_threads") or None
+        # Hands-free session (see _toggle_session): time limit, whether
+        # to beep after each entry, and the session currently running.
+        try:
+            self.session_minutes = max(1, int(settings.get("session_minutes", 30)))
+        except (TypeError, ValueError):
+            self.session_minutes = 30
+        self.session_beeps = settings.get("session_beeps", True) is not False
+        self.session = None
+        self._session_entries = None
+        self._session_busy = False
+        self._session_records = []
+        self._session_transcript = None
+        self._session_wav = None
+        # "gpu_starting" is written just before the model is started on
+        # the GPU and removed once it is running. Finding it here means
+        # the last run died in between — a broken GPU setup can take the
+        # whole program down instead of raising an error — so the GPU is
+        # switched off rather than walking into the same wall again.
+        self._gpu_crashed_last_run = bool(settings.get("gpu_starting"))
+        # Speech settings of the model currently loaded and working, so a
+        # switch that fails (e.g. a new model that can't be downloaded)
+        # can go back to them.
+        self._loaded_speech_settings = None
+        if self._gpu_crashed_last_run:
+            self.speech_settings["use_gpu"] = False
+            settings.pop("gpu_starting", None)
+            settings["use_gpu"] = False
+            save_app_settings(settings)
 
         self.excel = None
         self.aliases = {}
@@ -169,20 +208,52 @@ class App:
         self.current_status_key = "idle"
         self.current_status_kwargs = {}
 
-        w, h = int(980 * self.geom_scale), int(720 * self.geom_scale)
-        self.root.geometry(f"{w}x{h}")
         if SV_TTK_AVAILABLE:
             sv_ttk.set_theme("light")
         self._bump_named_fonts()
         self._bump_ttk_fonts()
         self._build_ui()
         self._apply_ui_language()
+        self._set_initial_size(settings)
         self.root.after(100, self._poll_queue)
 
         self._set_status("model_loading")
         threading.Thread(target=self._load_model, daemon=True).start()
 
     # ---------------- UI ----------------
+
+    def _set_initial_size(self, settings):
+        """
+        Opens the window at the size it was last closed at, or else just
+        big enough for its contents — not bigger. Dragging a Tk window
+        around gets laggy as its area grows, whatever is in it: on a
+        2560x1600 screen at 150% scaling a 1140x780 window dragged
+        smoothly and 1984x1360 or larger did not (tools/
+        window_drag_test.py). The old fixed opening size, 980x720 times
+        the display scale times the font boost, came to 1984x1458 there.
+        """
+        screen_w, screen_h = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        saved = settings.get("window_size")
+        if (isinstance(saved, list) and len(saved) == 2
+                and all(isinstance(v, int) and v >= 200 for v in saved)):
+            width, height = saved
+        else:
+            self.root.update_idletasks()
+            width, height = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
+        width, height = min(width, screen_w - 40), min(height, screen_h - 120)
+        self.root.geometry(f"{width}x{height}")
+
+    def _remember_window_size(self):
+        """Saves the window's size for next time — unless it's maximized,
+        so a maximized session doesn't become the normal opening size."""
+        try:
+            if self.root.state() != "normal":
+                return
+            settings = load_app_settings()
+            settings["window_size"] = [self.root.winfo_width(), self.root.winfo_height()]
+            save_app_settings(settings)
+        except tk.TclError:
+            pass
 
     def font(self, family, size, *rest):
         """Build a font tuple with `size` scaled by the global font boost."""
@@ -286,7 +357,9 @@ class App:
         row_h = int(30 * self.ui_scale * self.font_scale)
         style.configure("Treeview", font=self.jp_font, rowheight=row_h)
         style.configure("Treeview.Heading", font=(self.jp_font[0], self.jp_font[1], "bold"))
-        self.tree = ttk.Treeview(self.grid_frame, show="headings")
+        # height = rows shown when the window is at its smallest; the
+        # table grows with the window.
+        self.tree = ttk.Treeview(self.grid_frame, show="headings", height=6)
         self.tree.pack(fill="both", expand=True, side="left")
         self.tree.bind("<Double-1>", self._on_tree_double_click)
         self._tree_row_numbers = {}
@@ -301,6 +374,10 @@ class App:
         self.btn_new_row.pack(side="left")
         self.btn_undo = ttk.Button(bottom, command=self._undo)
         self.btn_undo.pack(side="left", padx=5)
+        self.btn_session = ttk.Button(bottom, command=self._toggle_session, style="Accent.TButton")
+        self.btn_session.pack(side="right")
+        self.btn_review = ttk.Button(bottom, command=self._open_transcript)
+        self.btn_review.pack(side="right", padx=(0, 8))
 
     def _apply_ui_language(self):
         self.root.title(t("app_title"))
@@ -319,6 +396,8 @@ class App:
         self.grid_hint_label.config(text=t("grid_edit_hint"))
         self.btn_new_row.config(text=t("new_row"))
         self.btn_undo.config(text=t("undo_last"))
+        self.btn_session.config(text=t("session_stop" if self.session else "session_start"))
+        self.btn_review.config(text=t("review_open"))
 
     def _on_language_change(self, event=None):
         lang = "ja" if self.lang_var.get() == "日本語" else "en"
@@ -339,23 +418,99 @@ class App:
     # ---------------- model loading ----------------
 
     def _load_model(self):
+        if self._gpu_crashed_last_run:
+            self._gpu_crashed_last_run = False
+            self._log(t("gpu_crashed_last_run"))
+
+        requested = dict(self.speech_settings)
+        use_gpu = requested.get("use_gpu", False)
+        if use_gpu:
+            self._mark_gpu_starting(True)
         try:
             self.transcriber = Transcriber(
-                model_size=self.speech_settings["model_size"],
+                model_size=requested["model_size"],
                 language=DEFAULT_LANGUAGE,
-                clean_audio_enabled=self.speech_settings["clean_audio"],
-                vad_enabled=self.speech_settings["vad_enabled"],
+                clean_audio_enabled=requested["clean_audio"],
+                vad_enabled=requested["vad_enabled"],
+                use_gpu=use_gpu,
+                cpu_threads=self.cpu_threads,
             )
+            self._loaded_speech_settings = requested
             self._set_status("idle")
             self._log(t("model_loaded"))
+            self._log_model_device()
         except Exception as e:
             self._set_status("idle")
-            self._log(t("model_load_error", error=str(e)))
+            self._log(self._describe_load_error(e, requested["model_size"]))
+            self._keep_previous_model(requested)
+        finally:
+            if use_gpu:
+                self._mark_gpu_starting(False)
+
+    # Signs that a model failed to load because it couldn't be downloaded
+    # (first use with no internet, or the download cut off part-way).
+    _DOWNLOAD_ERROR_MARKERS = (
+        "could not be reached", "getaddrinfo", "connecterror", "connection", "timed out",
+        "localentrynotfound", "offline", "incomplete", "snapshot", "proxy", "ssl",
+    )
+
+    @classmethod
+    def _describe_load_error(cls, error, model_size):
+        """A model-loading error as the log line to show: a plain
+        explanation when the model simply couldn't be downloaded, the raw
+        error otherwise."""
+        text = f"{type(error).__name__}: {error}".lower()
+        if any(marker in text for marker in cls._DOWNLOAD_ERROR_MARKERS):
+            return t("model_download_failed", model=model_size, error=str(error))
+        return t("model_load_error", error=str(error))
+
+    def _keep_previous_model(self, requested):
+        """After a model switch fails, carries on with the model that was
+        already loaded — and puts the saved settings back to it, so the
+        next start doesn't open with no working model at all."""
+        previous = self._loaded_speech_settings
+        if self.transcriber is None or not previous or previous == requested:
+            return
+        self.speech_settings = dict(previous)
+        app_settings = load_app_settings()
+        app_settings.update(previous)
+        save_app_settings(app_settings)
+        self._log(t("model_kept_previous", model=previous["model_size"]))
+
+    @staticmethod
+    def _mark_gpu_starting(starting):
+        """Sets or clears the "gpu_starting" marker in app_settings.json
+        (see __init__ for what it protects against)."""
+        settings = load_app_settings()
+        if starting:
+            settings["gpu_starting"] = True
+        else:
+            settings.pop("gpu_starting", None)
+        save_app_settings(settings)
+
+    def _log_model_device(self):
+        """Says what the model is running on — and, if the GPU was asked
+        for but isn't being used, exactly why and what to do about it."""
+        model = self.speech_settings["model_size"]
+        if self.transcriber.device == "cuda":
+            self._log(t("model_on_gpu", model=model))
+            return
+        self._log(t("model_on_cpu", model=model, threads=self.transcriber.cpu_threads))
+        if self.transcriber.gpu_problem:
+            reason, detail = self.transcriber.gpu_problem
+            if reason == GPU_NONE:
+                self._log(t("gpu_none"))
+            elif reason == GPU_LIBS_MISSING:
+                self._log(t("gpu_libs_missing", command=gpu_install_command()))
+            else:
+                self._log(t("gpu_failed", error=detail))
+        elif nvidia_gpu_count() > 0:
+            self._log(t("gpu_available_hint"))
 
     def _open_speech_settings(self):
         win = tk.Toplevel(self.root)
         win.title(t("speech_settings"))
-        win.geometry(f"{int(420 * self.geom_scale)}x{int(260 * self.geom_scale)}")
+        win.geometry(f"{int(420 * self.geom_scale)}x{int(350 * self.geom_scale)}")
         win.resizable(False, False)
 
         ttk.Label(win, text=t("speech_settings_instructions"), padding=10, justify="left", wraplength=int(390 * self.geom_scale)).pack(anchor="w")
@@ -366,8 +521,8 @@ class App:
         model_var = tk.StringVar(value=self.speech_settings["model_size"])
         model_combo = ttk.Combobox(
             row1, textvariable=model_var,
-            values=["tiny", "base", "small", "medium", "large-v3"],
-            width=14, state="readonly",
+            values=["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"],
+            width=16, state="readonly",
         )
         model_combo.pack(side="left")
 
@@ -377,17 +532,33 @@ class App:
         vad_var = tk.IntVar(value=1 if self.speech_settings["vad_enabled"] else 0)
         ttk.Checkbutton(win, text=t("vad_label"), variable=vad_var).pack(anchor="w", padx=10, pady=(5, 0))
 
+        gpu_var = tk.IntVar(value=1 if self.speech_settings.get("use_gpu") else 0)
+        ttk.Checkbutton(win, text=t("use_gpu_label"), variable=gpu_var).pack(anchor="w", padx=10, pady=(5, 0))
+
+        row_session = ttk.Frame(win, padding=(10, 8, 10, 0))
+        row_session.pack(fill="x")
+        ttk.Label(row_session, text=t("session_minutes_label")).pack(side="left")
+        session_var = tk.StringVar(value=str(self.session_minutes))
+        ttk.Spinbox(row_session, from_=1, to=600, increment=5, textvariable=session_var, width=6).pack(
+            side="left", padx=(8, 0))
+
         def save_and_reload():
+            try:
+                self.session_minutes = max(1, int(session_var.get()))
+            except ValueError:
+                pass
             new_settings = {
                 "model_size": model_var.get(),
                 "clean_audio": bool(clean_var.get()),
                 "vad_enabled": bool(vad_var.get()),
+                "use_gpu": bool(gpu_var.get()),
             }
             changed = new_settings != self.speech_settings
             self.speech_settings = new_settings
 
             app_settings = load_app_settings()
             app_settings.update(new_settings)
+            app_settings["session_minutes"] = self.session_minutes
             save_app_settings(app_settings)
 
             win.destroy()
@@ -618,7 +789,7 @@ class App:
             self.recorder.stop_listening()
         self.recorder = PushToTalkRecorder(
             hotkey=self.hotkey,
-            on_recording_start=lambda: self._set_status("recording"),
+            on_recording_start=self._on_ptt_start,
             on_recording_stop=self._on_audio_ready,
         )
         try:
@@ -626,11 +797,17 @@ class App:
         except Exception as e:
             self._log(t("hotkey_listener_error", error=str(e)))
 
+    def _on_ptt_start(self):
+        if self.session is None:
+            self._set_status("recording")
+
     def _on_audio_ready(self, audio):
+        if self.session is not None:
+            return  # a session is already listening to the microphone
         self._set_status("transcribing")
         threading.Thread(target=self._transcribe_and_apply, args=(audio,), daemon=True).start()
 
-    def _handle_transcript(self, text, log_transcript=True):
+    def _handle_transcript(self, text, log_transcript=True, log=None):
         """
         Given a transcribed text string, works out what to do with it.
         Returns a list of steps in the order they were spoken — each one
@@ -640,6 +817,7 @@ class App:
         ("次の行へ"), then more values. Shared between live push-to-talk
         and batch recording import so both behave identically.
         """
+        log = log or self._log
         if log_transcript:
             self.event_queue.put(("transcript", text))
 
@@ -647,35 +825,36 @@ class App:
             return None
 
         if not self.excel:
-            self._log(t("no_excel_open"))
+            log(t("no_excel_open"))
             return None
 
         parts, ignored_phrases = split_on_commands(text)
         for phrase in ignored_phrases:
-            self._log(t("command_phrase_ignored", phrase=phrase))
+            log(t("command_phrase_ignored", phrase=phrase))
 
         steps = []
         for kind, payload in parts:
             if kind == "command":
                 steps.append(("command", payload))
             else:
-                fields = self._parse_fields(payload)
+                fields = self._parse_fields(payload, log)
                 if fields:
                     steps.append(("fields", fields))
 
         if not steps:
             # 「記録を開始します」 on its own is expected to hold no data.
             if not is_session_marker_only(text):
-                self._log(t("no_keyword_heard", text=text))
+                log(t("no_keyword_heard", text=text))
             return None
         return steps
 
-    def _parse_fields(self, text):
+    def _parse_fields(self, text, log=None):
         """
         Works out the column values spoken in `text` — one stretch of an
         utterance with no voice command in it. Returns a fields list for
         _apply_fields, or None if no keyword was heard.
         """
+        log = log or self._log
         segments = split_into_segments(text, self.alias_map, with_spans=True)
         if not segments:
             return None
@@ -701,7 +880,7 @@ class App:
                         implicit_id_field = (key_col, True, "date", date_val, preamble)
                         break
                 if implicit_id_field is None:
-                    self._log(t("implicit_date_no_row", date=date_val))
+                    log(t("implicit_date_no_row", date=date_val))
 
         # Parse each matched keyword's trailing text. ID columns are parsed
         # as identifiers (date/code/number/text) for row lookup; text
@@ -712,7 +891,7 @@ class App:
         fields = [implicit_id_field] if implicit_id_field else []
         for column, value_text, was_fuzzy, kw_start, kw_end, is_last in segments:
             if was_fuzzy:
-                self._log(t("fuzzy_match_used", column=column))
+                log(t("fuzzy_match_used", column=column))
             single_value = True  # a number, an ID, or one of a fixed set of words
             if column in self.excel.key_columns:
                 kind, val = parse_identifier(value_text)
@@ -726,38 +905,39 @@ class App:
                     # value sits ACROSS the keyword, not after it.
                     val = match_expected_value_at_keyword(text, kw_start, kw_end, expected)
                     if val is not None:
-                        self._log(t("expected_value_at_keyword", column=column, value=val))
+                        log(t("expected_value_at_keyword", column=column, value=val))
                 if val is None:
                     single_value = False  # free text: it keeps everything said
                     # When another keyword follows, whatever comes after
                     # this value's last 。 is the lead-in to that keyword.
                     val = parse_text_value(value_text if is_last else trim_lead_in(value_text))
                     if expected and val:
-                        self._log(t("no_expected_match", column=column, text=val))
+                        log(t("no_expected_match", column=column, text=val))
                 fields.append((column, False, "text", val, value_text))
             else:
                 val = parse_number(value_text)
                 if val is not None:
-                    self._check_range(column, val)
+                    self._check_range(column, val, log)
                 fields.append((column, False, "number", val, value_text))
 
             if is_last and single_value:
                 leftover = unassigned_tail(value_text)
                 if leftover:
-                    self._log(t("unassigned_text", column=column, text=leftover))
+                    log(t("unassigned_text", column=column, text=leftover))
 
         return fields
 
-    def _check_range(self, column, val):
+    def _check_range(self, column, val, log=None):
         """Logs a warning if val falls outside the configured expected
         range for column. Never blocks — the value is still stored, this
         is purely informational so mistakes are easy to spot in the log."""
+        log = log or self._log
         range_bounds = self.expected_ranges.get(column)
         if not range_bounds:
             return
         lo, hi = range_bounds
         if (lo is not None and val < lo) or (hi is not None and val > hi):
-            self._log(t(
+            log(t(
                 "value_out_of_range", column=column, value=val,
                 lo=lo if lo is not None else "-∞", hi=hi if hi is not None else "∞",
             ))
@@ -771,12 +951,17 @@ class App:
             self._set_status("idle")
             return
 
+        started = time.perf_counter()
         try:
             text = self.transcriber.transcribe(audio, vocabulary_hint=self._vocabulary_hint())
         except Exception as e:
             self._log(t("transcription_error", error=str(e)))
             self._set_status("idle")
             return
+        self._log(t(
+            "transcribe_time",
+            audio=f"{len(audio) / AUDIO_SAMPLE_RATE:.1f}", seconds=f"{time.perf_counter() - started:.1f}",
+        ))
 
         for kind, payload in self._handle_transcript(text) or []:
             if kind == "command":
@@ -785,6 +970,216 @@ class App:
                 self.event_queue.put(("apply_fields", payload))
 
         self._set_status("idle")
+
+    # ---------------- hands-free session ----------------
+
+    def _toggle_session(self):
+        """
+        The session button. Starts listening continuously — no hotkey to
+        hold — cutting speech into entries at pauses and recognizing each
+        one in the background while the recording carries on; pressing it
+        again (or reaching the time limit) ends the session.
+
+        Nothing is written to the spreadsheet during a session: each entry
+        is logged exactly as heard, with a short preview of what it would
+        write, and kept in a transcript file next to the session's backup
+        recording. When the session ends, the review window opens — that
+        is where entries are checked, corrected and applied.
+        """
+        if self.session is not None:
+            self.btn_session.config(state="disabled")  # until it has wound down
+            self.session.stop(wait=False)
+            return
+        if not self.excel:
+            messagebox.showinfo(t("no_file_msgbox_title"), t("no_file_msgbox_body"))
+            return
+        if self.transcriber is None:
+            messagebox.showinfo(t("speech_settings"), t("model_not_loaded"))
+            return
+
+        entries = queue.Queue()
+        session = ListeningSession(
+            on_entry=lambda audio, start: entries.put((audio, start)),
+            on_stopped=lambda reason: self.event_queue.put(("session_ended", reason)),
+            wav_path=self._session_wav_path(),
+            max_seconds=self.session_minutes * 60,
+        )
+        try:
+            session.start()
+        except Exception as e:
+            self._log(t("session_mic_error", error=str(e)))
+            return
+        self.session = session
+        self._session_entries = entries
+        self._session_records = []
+        self._session_transcript = None
+        self._session_wav = session.wav_path
+        if session.wav_path:
+            try:
+                self._session_transcript = TranscriptWriter(
+                    transcript_path_for(session.wav_path), session.wav_path, self.excel.filepath)
+            except OSError as e:
+                self._log(t("session_backup_error", error=str(e)))
+        threading.Thread(target=self._session_worker, args=(entries,), daemon=True).start()
+        self.btn_session.config(text=t("session_stop"))
+        self._log(t("session_started", minutes=self.session_minutes, path=session.wav_path or "-"))
+        self._tick_session()
+
+    def _session_wav_path(self):
+        """<spreadsheet folder>/voice_sessions/<sheet>_<date>_<time>.wav,
+        or None (no backup) if that folder can't be created."""
+        folder = os.path.join(os.path.dirname(os.path.abspath(self.excel.filepath)), "voice_sessions")
+        stem = os.path.splitext(os.path.basename(self.excel.filepath))[0]
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as e:
+            self._log(t("session_backup_error", error=str(e)))
+            return None
+        return os.path.join(folder, f"{stem}_{datetime.datetime.now():%Y%m%d_%H%M%S}.wav")
+
+    def _tick_session(self):
+        """Once a second while a session runs: elapsed time and how many
+        entries are waiting to be recognized."""
+        if self.session is None:
+            return
+        elapsed = int(self.session.elapsed)
+        pending = self._session_entries.qsize() + (1 if self._session_busy else 0)
+        self._set_status("session_listening", elapsed=f"{elapsed // 60}:{elapsed % 60:02d}", pending=pending)
+        self.root.after(1000, self._tick_session)
+
+    def _session_ended(self, reason):
+        """On the main thread, once the microphone has been released."""
+        session, self.session = self.session, None
+        if session is None:
+            return
+        self._session_entries.put(None)  # after any entries still queued
+        self.btn_session.config(text=t("session_start"), state="normal")
+        if reason == "time_limit":
+            self._log(t("session_time_limit", minutes=self.session_minutes))
+        elapsed = int(session.elapsed)
+        self._log(t("session_stopped", elapsed=f"{elapsed // 60}:{elapsed % 60:02d}", entries=session.entries))
+        if session.wav_path:
+            self._log(t("session_backup_saved", path=session.wav_path))
+        if self._session_transcript:
+            self._log(t("session_transcript_saved", path=self._session_transcript.path))
+        if not self._session_busy and self._session_entries.qsize() <= 1:
+            self._set_status("idle")
+        else:
+            self._set_status("session_finishing")
+
+    def _session_worker(self, entries):
+        """Recognizes the session's entries one by one, in the order they
+        were spoken, while the recording continues. Records them; writes
+        nothing to the spreadsheet."""
+        while True:
+            item = entries.get()
+            if item is None:
+                break
+            audio, start = item
+            self._session_busy = True
+            try:
+                record = self._record_session_entry(audio, start)
+            finally:
+                self._session_busy = False
+            if record is not None:
+                self._session_records.append(record)
+                if self._session_transcript:
+                    try:
+                        self._session_transcript.add(record)
+                    except OSError as e:
+                        self._log(t("session_backup_error", error=str(e)))
+            self._beep(record is not None and record["would_write"])
+        self.event_queue.put(("session_review", None))
+
+    def _record_session_entry(self, audio, start):
+        """Recognizes one entry and logs it as heard, with the preview of
+        what it would write and any warnings. Returns the record for the
+        transcript and review, or None if nothing was recognized."""
+        transcriber = self.transcriber
+        if transcriber is None:
+            self._log(t("model_not_loaded"))
+            return None
+        try:
+            text = transcriber.transcribe(audio, vocabulary_hint=self._vocabulary_hint()).strip()
+        except Exception as e:
+            self._log(t("transcription_error", error=str(e)))
+            return None
+        if not text:
+            return None
+        self.event_queue.put(("transcript", text))
+        preview, notes = self._preview_transcript(text)
+        self._log(t("session_heard", time=format_offset(start), text=text,
+                    preview=preview or t("preview_nothing")))
+        for note in notes:
+            self._log("      ⚠ " + note)
+        return {"start": start, "end": start + len(audio) / AUDIO_SAMPLE_RATE, "text": text,
+                "would_write": bool(preview)}
+
+    def _preview_transcript(self, text):
+        """What `text` would do if applied — e.g. "[製造番号=TR-90524]
+        巻線抵抗=100" — and the warnings parsing it raises, without
+        writing or logging anything."""
+        notes = []
+        steps = self._handle_transcript(text, log_transcript=False, log=notes.append) or []
+        # "No keyword heard" is already said by the empty preview.
+        notes = [n for n in notes if n != t("no_keyword_heard", text=text)]
+        return self._describe_steps(steps), notes
+
+    def _describe_steps(self, steps):
+        parts = []
+        for kind, payload in steps:
+            if kind == "command":
+                parts.append(t("preview_next_row" if payload == "next_row" else "preview_undo"))
+                continue
+            for column, is_key, _kind, val, _raw in payload:
+                shown = "?" if val in (None, "") else self._format_id(val)
+                parts.append(f"[{column}={shown}]" if is_key else f"{column}={shown}")
+        return "  ".join(parts)
+
+    def _open_review(self):
+        """When a session's last entry has been recognized."""
+        self._set_status("idle")
+        if not self._session_records:
+            self._log(t("review_nothing"))
+            return
+        ReviewWindow(self, self._session_records, self._session_wav)
+
+    def _open_transcript(self):
+        """"Review transcript...": a saved session, to review or apply again
+        (e.g. after changing keywords)."""
+        if not self.excel:
+            messagebox.showinfo(t("no_file_msgbox_title"), t("no_file_msgbox_body"))
+            return
+        folder = os.path.join(os.path.dirname(os.path.abspath(self.excel.filepath)), "voice_sessions")
+        path = filedialog.askopenfilename(
+            title=t("review_open"), initialdir=folder if os.path.isdir(folder) else None,
+            filetypes=[("Transcript", "*.transcript.jsonl"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            records, wav = load_transcript(path)
+        except (OSError, UnicodeDecodeError) as e:
+            self._log(t("review_load_error", error=str(e)))
+            return
+        if not records:
+            self._log(t("review_nothing"))
+            return
+        ReviewWindow(self, records, wav)
+
+    def _beep(self, success):
+        """A short high tone when an entry was written, a low one when
+        nothing usable was heard — hands-free means not watching the
+        screen. Windows only; "session_beeps": false in app_settings.json
+        turns it off."""
+        if not self.session_beeps:
+            return
+        try:
+            import winsound
+        except ImportError:
+            return
+        frequency, duration = (1320, 90) if success else (440, 250)
+        threading.Thread(target=winsound.Beep, args=(frequency, duration), daemon=True).start()
 
     # ---------------- importing a pre-recorded session ----------------
 
@@ -829,6 +1224,7 @@ class App:
 
         total = len(segments)
         self._log(t("import_segments_found", count=total))
+        started = time.perf_counter()
 
         applied = 0
         skipped = 0
@@ -866,6 +1262,10 @@ class App:
                 applied += 1
 
         self._log(t("import_finished", applied=applied, skipped=skipped, total=total))
+        self._log(t(
+            "import_time",
+            audio=f"{len(audio) / AUDIO_SAMPLE_RATE:.0f}", seconds=f"{time.perf_counter() - started:.0f}",
+        ))
         self._set_status("idle")
 
     # ---------------- applying parsed fields (main thread only) ----------------
@@ -1169,6 +1569,8 @@ class App:
                     status_key, status_text = payload
                     colors = {
                         "recording": "#c42b1c",
+                        "session_listening": "#c42b1c",
+                        "session_finishing": "#0067c0",
                         "transcribing": "#0067c0",
                         "importing_loading": "#0067c0",
                         "importing_progress": "#0067c0",
@@ -1201,6 +1603,10 @@ class App:
                                 self._undo()
                     finally:
                         done_event.set()
+                elif kind == "session_ended":
+                    self._session_ended(payload)
+                elif kind == "session_review":
+                    self._open_review()
                 elif kind == "command":
                     if payload == "next_row":
                         self._next_row()
@@ -1213,6 +1619,9 @@ class App:
     def on_close(self):
         if self.recorder:
             self.recorder.stop_listening()
+        if self.session is not None:
+            self.session.stop(wait=True)  # closes the backup recording properly
+        self._remember_window_size()
         self.root.destroy()
 
 

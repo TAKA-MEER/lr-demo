@@ -1,0 +1,314 @@
+"""
+session_recorder.py
+
+Hands-free "session" recording: the microphone stays open for the whole
+session, speech is cut into entries at pauses as it comes in, and each
+finished entry is handed over for recognition straight away — while the
+recording carries on. The whole session is also written to a WAV file as
+a backup, which can be re-processed later with "Import Recording".
+
+Entries are cut by the same rule the recording import uses (a pause of
+about 1.2 s), using the same voice detector (Silero, bundled with
+faster-whisper), but frame by frame as the audio arrives instead of over
+a finished file.
+"""
+
+import collections
+import queue
+import threading
+import time
+import wave
+
+import numpy as np
+
+SAMPLE_RATE = 16000
+FRAME = 512                                   # samples per detector step (32 ms)
+FRAME_MS = FRAME * 1000 / SAMPLE_RATE
+
+
+class EntrySplitter:
+    """
+    Turns a stream of audio frames into entries (one per thing said),
+    given a function that says how likely each frame is to be speech.
+
+      threshold / release: a frame at or above `threshold` is speech, one
+          below `release` is silence; in between keeps the current state
+          (the same hysteresis the file splitter uses)
+      min_silence_ms: a pause this long ends an entry
+      min_speech_ms:  entries with less speech than this are dropped
+          (coughs, clicks, a door)
+      pad_ms: audio kept before and after the speech, so the first and
+          last syllables aren't clipped
+      max_entry_s: an entry that runs this long without a pause is cut
+          anyway (someone talking continuously nearby)
+    """
+
+    def __init__(self, speech_prob, threshold=0.5, release=0.35, min_silence_ms=1200,
+                 min_speech_ms=300, pad_ms=200, max_entry_s=30):
+        self.speech_prob = speech_prob
+        self.threshold, self.release = threshold, release
+        self.silence_frames = int(min_silence_ms / FRAME_MS)
+        self.min_speech_frames = max(1, int(min_speech_ms / FRAME_MS))
+        self.pad_frames = int(pad_ms / FRAME_MS)
+        self.max_frames = int(max_entry_s * 1000 / FRAME_MS)
+        self._preroll = collections.deque(maxlen=self.pad_frames)
+        self._reset()
+
+    def _reset(self):
+        self._entry = None          # list of frames while inside an entry
+        self._speech = 0
+        self._silence_run = 0
+
+    # Frames fed so far, and where (in seconds from the start of the
+    # stream) the entry most recently returned begins — so it can be found
+    # again in the session's backup recording.
+    frames_fed = 0
+    last_start = 0.0
+
+    def feed(self, frame):
+        """Takes one FRAME-sample frame; returns a finished entry (1-D
+        float32 array) when this frame completes one, else None."""
+        p = self.speech_prob(frame)
+        self.frames_fed += 1
+        if self._entry is None:
+            if p >= self.threshold:
+                self._entry_start_frame = self.frames_fed - 1 - len(self._preroll)
+                self._entry = list(self._preroll) + [frame]
+                self._preroll.clear()
+                self._speech, self._silence_run = 1, 0
+            else:
+                self._preroll.append(frame)
+            return None
+
+        self._entry.append(frame)
+        if p >= self.threshold:
+            self._speech += 1
+            self._silence_run = 0
+        elif p < self.release:
+            self._silence_run += 1
+
+        if self._silence_run >= self.silence_frames:
+            keep = len(self._entry) - self._silence_run + self.pad_frames
+            return self._finish(self._entry[:keep])
+        if len(self._entry) >= self.max_frames:
+            return self._finish(self._entry)
+        return None
+
+    def flush(self):
+        """End of the session: whatever is still being said is an entry."""
+        if self._entry is None:
+            return None
+        entry = self._entry
+        if self._silence_run:
+            entry = entry[:len(entry) - self._silence_run + self.pad_frames]
+        return self._finish(entry)
+
+    def _finish(self, frames):
+        enough = self._speech >= self.min_speech_frames
+        self.last_start = self._entry_start_frame * FRAME / SAMPLE_RATE
+        self._reset()
+        return np.concatenate(frames).astype(np.float32) if enough and frames else None
+
+
+def silero_speech_prob():
+    """Per-frame speech probability from the Silero model that comes with
+    faster-whisper (the same one the file splitter uses)."""
+    from faster_whisper.vad import get_vad_model
+    model = get_vad_model()
+    state, context = model.get_initial_states(batch_size=1)
+    holder = {"state": state, "context": context}
+
+    def prob(frame):
+        out, holder["state"], holder["context"] = model(frame, holder["state"], holder["context"], SAMPLE_RATE)
+        return float(np.asarray(out).reshape(-1)[0])
+
+    return prob
+
+
+class ListeningSession:
+    """
+    One hands-free session. start() opens the microphone; every finished
+    entry is passed to on_entry(audio, start_seconds) from a background
+    thread (start_seconds: where it begins in the session); stop()
+    (or reaching max_seconds) ends it. on_stopped(reason) is called once
+    at the end with "stopped" or "time_limit".
+    """
+
+    def __init__(self, on_entry, on_stopped=None, wav_path=None, max_seconds=30 * 60,
+                 speech_prob=None, input_stream=None):
+        self.on_entry = on_entry
+        self.on_stopped = on_stopped
+        self.wav_path = wav_path
+        self.max_seconds = max_seconds
+        self.entries = 0
+        self._speech_prob = speech_prob
+        self._input_stream = input_stream   # for tests: replaces sounddevice.InputStream
+        self._blocks = queue.Queue()
+        self._stop = threading.Event()
+        self._started_at = None
+        self._recorded = 0                   # samples
+        self._stream = None
+        self._thread = None
+        self._wav = None
+
+    @property
+    def elapsed(self):
+        """Seconds of audio recorded so far."""
+        return self._recorded / SAMPLE_RATE
+
+    def start(self):
+        splitter = EntrySplitter(self._speech_prob or silero_speech_prob())
+        if self.wav_path:
+            self._wav = wave.open(self.wav_path, "wb")
+            self._wav.setnchannels(1)
+            self._wav.setsampwidth(2)
+            self._wav.setframerate(SAMPLE_RATE)
+
+        def callback(indata, frames, time_info, status):
+            self._blocks.put(indata[:, 0].copy())
+
+        if self._input_stream is None:
+            import sounddevice as sd
+            make_stream = sd.InputStream
+        else:
+            make_stream = self._input_stream
+        try:
+            self._stream = make_stream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                                       blocksize=FRAME, callback=callback)
+            self._stream.start()
+        except Exception:
+            if self._wav:
+                self._wav.close()
+            raise
+        self._started_at = time.time()
+        self._thread = threading.Thread(target=self._run, args=(splitter,), daemon=True)
+        self._thread.start()
+
+    def stop(self, wait=True):
+        self._stop.set()
+        if wait and self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=10)
+
+    def _run(self, splitter):
+        pending = np.zeros(0, dtype=np.float32)
+        reason = "stopped"
+        try:
+            while True:
+                try:
+                    block = self._blocks.get(timeout=0.2)
+                except queue.Empty:
+                    block = None
+                if block is not None:
+                    self._recorded += len(block)
+                    if self._wav:
+                        pcm = (np.clip(block, -1.0, 1.0) * 32767).astype("<i2")
+                        self._wav.writeframes(pcm.tobytes())
+                    pending = np.concatenate([pending, block])
+                    while len(pending) >= FRAME:
+                        frame, pending = pending[:FRAME], pending[FRAME:]
+                        entry = splitter.feed(frame)
+                        if entry is not None:
+                            self._hand_over(entry, splitter.last_start)
+                if self.elapsed >= self.max_seconds:
+                    reason = "time_limit"
+                    break
+                if self._stop.is_set() and self._blocks.empty():
+                    break
+        finally:
+            try:
+                if self._stream is not None:
+                    self._stream.stop()
+                    self._stream.close()
+            except Exception:
+                pass
+            entry = splitter.flush()
+            if entry is not None:
+                self._hand_over(entry, splitter.last_start)
+            if self._wav:
+                self._wav.close()
+            if self.on_stopped:
+                self.on_stopped(reason)
+
+    def _hand_over(self, entry, start_seconds):
+        self.entries += 1
+        self.on_entry(entry, start_seconds)
+
+
+if __name__ == "__main__":
+    import os
+    import tempfile
+
+    def check(label, got, expected):
+        print(f"[{'OK' if got == expected else 'CHECK'}] {label}: {got!r}"
+              + ("" if got == expected else f" (expected {expected!r})"))
+
+    # A stand-in "microphone": frames whose first sample says whether
+    # they are speech (1.0) or silence (0.0); the fake detector reads it.
+    def frames(pattern):
+        """pattern: list of (seconds, is_speech)"""
+        out = []
+        for seconds, is_speech in pattern:
+            for _ in range(int(seconds * 1000 / FRAME_MS)):
+                out.append(np.full(FRAME, 1.0 if is_speech else 0.0, dtype=np.float32))
+        return out
+
+    def fake_prob(frame):
+        return 0.9 if frame[0] > 0.5 else 0.05
+
+    def split(pattern, with_starts=False, **kwargs):
+        s = EntrySplitter(fake_prob, **kwargs)
+        entries, starts = [], []
+        for f in frames(pattern):
+            e = s.feed(f)
+            if e is not None:
+                entries.append(e)
+                starts.append(round(s.last_start, 1))
+        last = s.flush()
+        if last is not None:
+            entries.append(last)
+            starts.append(round(s.last_start, 1))
+        lengths = [round(len(e) / SAMPLE_RATE, 1) for e in entries]
+        return (lengths, starts) if with_starts else lengths
+
+    check("two sentences with a 2 s pause -> two entries (speech + 0.2 s padding each side)",
+          split([(1, 0), (3, 1), (2, 0), (2, 1), (2, 0)]), [3.4, 2.4])
+    check("each entry knows where it starts in the session (0.2 s before the speech)",
+          split([(1, 0), (3, 1), (2, 0), (2, 1), (2, 0)], with_starts=True)[1], [0.8, 5.8])
+    check("a short 0.5 s pause inside a sentence doesn't cut it",
+          split([(1, 0), (2, 1), (0.5, 0), (2, 1), (2, 0)]), [4.8])
+    check("a 0.1 s click is not an entry", split([(1, 0), (0.1, 1), (2, 0)]), [])
+    check("continuous talk is cut every 30 s", split([(65, 1)]), [30.0, 30.0, 5.0])
+    check("speech still going when the session stops is kept", split([(1, 0), (3, 1)]), [3.2])
+
+    # A whole session against a fake input stream.
+    class FakeStream:
+        def __init__(self, samplerate, channels, dtype, blocksize, callback):
+            self.callback = callback
+        def start(self):
+            def play():
+                for f in frames([(0.5, 0), (2, 1), (1.5, 0), (1, 1), (1.5, 0)]):
+                    self.callback(f.reshape(-1, 1), FRAME, None, None)
+            threading.Thread(target=play).start()
+        def stop(self): pass
+        def close(self): pass
+
+    with tempfile.TemporaryDirectory() as tmp:
+        got, ended = [], []
+        wav_path = os.path.join(tmp, "session.wav")
+        session = ListeningSession(lambda a, start: got.append(round(len(a) / SAMPLE_RATE, 1)), ended.append,
+                                   wav_path=wav_path, speech_prob=fake_prob, input_stream=FakeStream)
+        session.start()
+        time.sleep(1.0)
+        session.stop()
+        with wave.open(wav_path, "rb") as w:
+            wav_seconds = round(w.getnframes() / w.getframerate(), 1)
+        check("session: entries handed over as they finish, stopped cleanly",
+              (got, ended, session.entries), ([2.4, 1.4], ["stopped"], 2))
+        check("session: the backup WAV holds the whole session (200 frames of 32 ms)", wav_seconds, 6.4)
+
+        got, ended = [], []
+        session = ListeningSession(lambda a, start: got.append(a), ended.append, max_seconds=3,
+                                   speech_prob=fake_prob, input_stream=FakeStream)
+        session.start()
+        time.sleep(1.0)
+        check("session: stops itself at the time limit", ended, ["time_limit"])

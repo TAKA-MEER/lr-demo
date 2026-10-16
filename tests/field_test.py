@@ -20,11 +20,16 @@ parsing code altered what gets written to the sheet for real-world input
 — either a regression, or an intended improvement (in which case update
 the expectation here).
 
+It also checks how the speech model is started — which processor, how
+many threads, which model file — using a stand-in for the model itself.
+
 What this does NOT cover: speech recognition itself, audio cleanup, the
-recording splitter and the GUI.
+recording splitter, the GUI, and anything that needs a real GPU.
 """
 
 import datetime
+import importlib.util
+import json
 import os
 import queue
 import shutil
@@ -60,8 +65,38 @@ for _name in [
 ]:
     sys.modules[_name] = _Stub(_name)
 
+
+
+class FakeWhisperModel:
+    """Stands in for faster_whisper.WhisperModel: records how it was
+    started and can be told to fail on the GPU."""
+
+    created = []         # one dict of keyword arguments per model started
+    fail_on_gpu = ()     # compute types that should fail to start on the GPU
+
+    def __init__(self, model_name, **kwargs):
+        if kwargs.get("device") == "cuda" and kwargs.get("compute_type") in FakeWhisperModel.fail_on_gpu:
+            raise RuntimeError("CUDA failed with error out of memory")
+        self.transcribed = 0
+        FakeWhisperModel.created.append(dict(kwargs, model=model_name, instance=self))
+
+    def transcribe(self, audio, **kwargs):
+        self.transcribed += 1
+        return iter(()), None
+
+
+sys.modules["faster_whisper"] = _Stub("faster_whisper")
+sys.modules["faster_whisper"].WhisperModel = FakeWhisperModel
+
 import openpyxl  # noqa: E402
 import main  # noqa: E402
+import compute_device  # noqa: E402
+
+# The real transcriber.py (the name "transcriber" itself is a stand-in
+# above, so that main doesn't pull in the audio stack).
+_spec = importlib.util.spec_from_file_location("real_transcriber", os.path.join(PROJECT_DIR, "transcriber.py"))
+real_transcriber = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(real_transcriber)
 
 # Log lines are recorded by message key ("matched_row_by_number") rather
 # than as translated sentences, so rewording a message doesn't break this.
@@ -406,13 +441,343 @@ def test_commands_and_numbers():
     s.close()
 
 
+# ------------------------------------------- how the model is started
+
+def _start(gpu=None, fail_on_gpu=(), **kwargs):
+    """Starts a Transcriber against the fake model. `gpu` is what the
+    GPU check should report: None (not consulted), or a
+    (status, missing_libraries) pair."""
+    FakeWhisperModel.created = []
+    FakeWhisperModel.fail_on_gpu = fail_on_gpu
+    consulted = []
+
+    def fake_gpu_status():
+        consulted.append(True)
+        return gpu
+
+    real_transcriber.gpu_status = fake_gpu_status
+    transcriber = real_transcriber.Transcriber(**kwargs)
+    started = [{k: v for k, v in c.items() if k != "instance"} for c in FakeWhisperModel.created]
+    return transcriber, started, bool(consulted)
+
+
+def test_model_startup():
+    print("--- how the speech model is started ---")
+    auto_threads = compute_device.default_cpu_threads()
+
+    tr, started, consulted = _start(model_size="large-v3")
+    check("default: CPU, int8, thread count chosen for this PC (not the engine's fixed 4)",
+          (started, tr.device, tr.cpu_threads, tr.gpu_problem, consulted),
+          ([{"model": "large-v3", "device": "cpu", "compute_type": "int8", "cpu_threads": auto_threads}],
+           "cpu", auto_threads, None, False))
+
+    tr, started, _ = _start(model_size="large-v3", cpu_threads=6)
+    check("cpu_threads override is respected", started[0]["cpu_threads"], 6)
+
+    tr, started, _ = _start(model_size="large-v3-turbo")
+    check("large-v3-turbo is fetched from its repository on a faster-whisper that doesn't know the name",
+          started[0]["model"], "mobiuslabsgmbh/faster-whisper-large-v3-turbo")
+
+    tr, started, consulted = _start(model_size="large-v3", use_gpu=True, gpu=(compute_device.GPU_OK, []))
+    check("GPU ready: model started on it in float16 and warmed up once",
+          (started, tr.device, tr.gpu_problem, FakeWhisperModel.created[0]["instance"].transcribed),
+          ([{"model": "large-v3", "device": "cuda", "compute_type": "float16"}], "cuda", None, 1))
+
+    tr, started, _ = _start(model_size="large-v3", use_gpu=True, gpu=(compute_device.GPU_OK, []),
+                            fail_on_gpu=("float16",))
+    check("GPU short of memory in float16: int8_float16 is used instead",
+          ([s["compute_type"] for s in started], tr.device), (["int8_float16"], "cuda"))
+
+    tr, started, _ = _start(model_size="large-v3", use_gpu=True, gpu=(compute_device.GPU_OK, []),
+                            fail_on_gpu=("float16", "int8_float16"))
+    check("GPU fails to start: falls back to the CPU and keeps the reason",
+          (started[-1]["device"], tr.device, tr.gpu_problem),
+          ("cpu", "cpu", ("gpu_failed", "CUDA failed with error out of memory")))
+
+    tr, started, _ = _start(model_size="large-v3", use_gpu=True, gpu=(compute_device.GPU_NONE, []))
+    check("GPU asked for but there is none: CPU, GPU never touched",
+          ([s["device"] for s in started], tr.gpu_problem), (["cpu"], ("gpu_none", "")))
+
+    tr, started, _ = _start(model_size="large-v3", use_gpu=True,
+                            gpu=(compute_device.GPU_LIBS_MISSING, ["cudnn_ops64_9.dll"]))
+    check("GPU present but its libraries are missing: CPU, GPU never touched",
+          ([s["device"] for s in started], tr.gpu_problem), (["cpu"], ("gpu_libs_missing", "cudnn_ops64_9.dll")))
+
+    # What the app tells the user about it.
+    def device_log(transcriber, gpus_visible):
+        app = main.App.__new__(main.App)
+        app.speech_settings = {"model_size": "large-v3"}
+        app.transcriber = transcriber
+        logs = []
+        app._log = logs.append
+        main.nvidia_gpu_count = lambda: gpus_visible
+        app._log_model_device()
+        return logs
+
+    tr, _, _ = _start(model_size="large-v3")
+    check("log: on CPU, no NVIDIA card", device_log(tr, 0), ["model_on_cpu"])
+    check("log: on CPU, NVIDIA card available -> points to the GPU option", device_log(tr, 1),
+          ["model_on_cpu", "gpu_available_hint"])
+    tr, _, _ = _start(model_size="large-v3", use_gpu=True, gpu=(compute_device.GPU_LIBS_MISSING, ["x.dll"]))
+    check("log: libraries missing -> says how to install them", device_log(tr, 1),
+          ["model_on_cpu", "gpu_libs_missing"])
+    tr, _, _ = _start(model_size="large-v3", use_gpu=True, gpu=(compute_device.GPU_OK, []))
+    check("log: on GPU", device_log(tr, 1), ["model_on_gpu"])
+
+    # The marker that lets the app recover if starting on the GPU kills it.
+    tmpdir = tempfile.mkdtemp(prefix="field_test_")
+    real_settings_path = main.APP_SETTINGS_PATH
+    try:
+        main.APP_SETTINGS_PATH = os.path.join(tmpdir, "app_settings.json")
+        with open(main.APP_SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump({"model_size": "large-v3", "use_gpu": True}, f)
+        main.App._mark_gpu_starting(True)
+        during = main.load_app_settings()
+        main.App._mark_gpu_starting(False)
+        after = main.load_app_settings()
+        check("gpu_starting marker is set while starting on the GPU and cleared afterwards",
+              (during.get("gpu_starting"), after),
+              (True, {"model_size": "large-v3", "use_gpu": True}))
+    finally:
+        main.APP_SETTINGS_PATH = real_settings_path
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# --------------------------------------- when a model can't be loaded
+
+def test_model_switch_failure():
+    print("--- switching to a model that can't be downloaded ---")
+    hub_error = RuntimeError(
+        "The cached snapshot for 'mobiuslabsgmbh/faster-whisper-large-v3-turbo' (revision 'main') is "
+        "incomplete: 1 file(s) are missing (model.bin). The Hub could not be reached "
+        "(ConnectError: [Errno 11001] getaddrinfo failed)."
+    )
+
+    class WorkingModel:
+        device, cpu_threads, gpu_problem = "cpu", 8, None
+
+    def make_transcriber(fail_with=None):
+        def factory(**kwargs):
+            if fail_with is not None:
+                raise fail_with
+            return WorkingModel()
+        return factory
+
+    tmpdir = tempfile.mkdtemp(prefix="field_test_")
+    real_settings_path, real_transcriber_class = main.APP_SETTINGS_PATH, main.Transcriber
+    try:
+        main.APP_SETTINGS_PATH = os.path.join(tmpdir, "app_settings.json")
+        main.nvidia_gpu_count = lambda: 0
+        app = main.App.__new__(main.App)
+        app.logs = []
+        app._log = app.logs.append
+        app._set_status = lambda *args, **kwargs: None
+        app._gpu_crashed_last_run = False
+        app._loaded_speech_settings = None
+        app.transcriber = None
+        app.cpu_threads = None
+
+        working = {"model_size": "large-v3", "clean_audio": True, "vad_enabled": True, "use_gpu": False}
+        app.speech_settings = dict(working)
+        main.save_app_settings(dict(working, ui_language="ja"))
+        main.Transcriber = make_transcriber()
+        app._load_model()
+        loaded = app.transcriber
+
+        # What the Speech Settings dialog does: save the new choice, reload.
+        wanted = dict(working, model_size="large-v3-turbo")
+        app.speech_settings = dict(wanted)
+        main.save_app_settings(dict(wanted, ui_language="ja"))
+        app.logs.clear()
+        main.Transcriber = make_transcriber(fail_with=hub_error)
+        app._load_model()
+
+        check("the download failure is explained, and the previous model kept",
+              app.logs, ["model_download_failed", "model_kept_previous"])
+        check("...the previous model is still the one in use", app.transcriber is loaded, True)
+        check("...and the settings (in the app and on disk) point back at it",
+              (app.speech_settings["model_size"], main.load_app_settings()),
+              ("large-v3", dict(working, ui_language="ja")))
+
+        app.logs.clear()
+        main.Transcriber = make_transcriber(fail_with=ValueError("Invalid model size 'large-v9'"))
+        app.speech_settings = dict(working, model_size="large-v9")
+        app._load_model()
+        check("any other loading error is shown as it is", app.logs, ["model_load_error", "model_kept_previous"])
+    finally:
+        main.APP_SETTINGS_PATH, main.Transcriber = real_settings_path, real_transcriber_class
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ------------------------------------------------------- window size
+
+def test_window_size():
+    print("--- window size ---")
+
+    class FakeRoot:
+        def __init__(self, state="normal"):
+            self.geometry_set, self._state = None, state
+        def winfo_screenwidth(self): return 2560
+        def winfo_screenheight(self): return 1600
+        def update_idletasks(self): pass
+        def winfo_reqwidth(self): return 1210
+        def winfo_reqheight(self): return 1020
+        def winfo_width(self): return 1400
+        def winfo_height(self): return 950
+        def geometry(self, spec): self.geometry_set = spec
+        def state(self): return self._state
+
+    app = main.App.__new__(main.App)
+    app.root = FakeRoot()
+    app._set_initial_size({})
+    check("first start: just big enough for the contents (not the old 1984x1458)", app.root.geometry_set, "1210x1020")
+    app._set_initial_size({"window_size": [1500, 1000]})
+    check("later starts: the size it was closed at", app.root.geometry_set, "1500x1000")
+    app._set_initial_size({"window_size": [4000, 3000]})
+    check("never larger than the screen", app.root.geometry_set, "2520x1480")
+    app._set_initial_size({"window_size": "garbage"})
+    check("a damaged saved size is ignored", app.root.geometry_set, "1210x1020")
+
+    tmpdir = tempfile.mkdtemp(prefix="field_test_")
+    real_settings_path = main.APP_SETTINGS_PATH
+    try:
+        main.APP_SETTINGS_PATH = os.path.join(tmpdir, "app_settings.json")
+        main.save_app_settings({"ui_language": "ja"})
+        app.root = FakeRoot()
+        app._remember_window_size()
+        check("closing saves the size", main.load_app_settings(), {"ui_language": "ja", "window_size": [1400, 950]})
+        main.save_app_settings({"ui_language": "ja"})
+        app.root = FakeRoot(state="zoomed")
+        app._remember_window_size()
+        check("...but not when maximized", main.load_app_settings(), {"ui_language": "ja"})
+    finally:
+        main.APP_SETTINGS_PATH = real_settings_path
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ------------------------------------------------- hands-free session
+
+def test_session():
+    print("--- hands-free session ---")
+    import threading
+    import time
+    import numpy as np
+    import session_recorder
+    import session_review
+
+    # A stand-in microphone: three bursts of "speech" separated by pauses.
+    # A frame's first sample says whether it's speech; the stand-in
+    # detector reads that.
+    def frames(pattern):
+        out = []
+        for seconds, speech in pattern:
+            for _ in range(int(seconds * 1000 / session_recorder.FRAME_MS)):
+                out.append(np.full(session_recorder.FRAME, 1.0 if speech else 0.0, dtype=np.float32))
+        return out
+
+    class FakeMicrophone:
+        def __init__(self, samplerate, channels, dtype, blocksize, callback):
+            self.callback = callback
+        def start(self):
+            def play():
+                for f in frames([(0.5, 0), (1.5, 1), (1.5, 0), (1.0, 1), (1.5, 0), (1.5, 1), (1.5, 0)]):
+                    self.callback(f.reshape(-1, 1), session_recorder.FRAME, None, None)
+            threading.Thread(target=play, daemon=True).start()
+        def stop(self): pass
+        def close(self): pass
+
+    class TestSession(session_recorder.ListeningSession):
+        def __init__(self, **kwargs):
+            super().__init__(speech_prob=lambda f: 0.9 if f[0] > 0.5 else 0.05,
+                             input_stream=FakeMicrophone, **kwargs)
+
+    heard = ["製造番号はTR-90524です。巻線抵抗は100です", "えーと", "絶縁抵抗は200です。次の行へ"]
+
+    class FakeTranscriber:
+        texts = iter(heard)
+        def transcribe(self, audio, vocabulary_hint=None):
+            return next(self.texts)
+
+    class FakeButton:
+        def __init__(self): self.options = {}
+        def config(self, **kwargs): self.options.update(kwargs)
+
+    reviews = []
+    real_session_class, real_review_class = main.ListeningSession, main.ReviewWindow
+    main.ListeningSession = TestSession
+    main.ReviewWindow = lambda app, records, wav: reviews.append((list(records), wav))
+    s = Session()
+    app = s.app
+    try:
+        app.transcriber = FakeTranscriber()
+        app.session, app._session_entries, app._session_busy = None, None, False
+        app._session_records, app._session_transcript, app._session_wav = [], None, None
+        app.session_minutes, app.session_beeps = 30, False
+        app.btn_session = FakeButton()
+        app.root = types.SimpleNamespace(after=lambda ms, fn: None)
+        statuses = []
+        app._set_status = lambda key, **kw: statuses.append(key)
+
+        def pump(seconds, until):
+            """Plays the main thread: handles what the background threads send."""
+            end = time.time() + seconds
+            while time.time() < end:
+                try:
+                    kind, payload = app.event_queue.get(timeout=0.05)
+                except queue.Empty:
+                    if until():
+                        return
+                    continue
+                if kind == "session_ended":
+                    app._session_ended(payload)
+                elif kind == "session_review":
+                    app._open_review()
+                elif kind == "batch_step":
+                    raise AssertionError("a session must not write to the sheet")
+
+        app._toggle_session()
+        check("session starts: button turns into Stop, backup goes next to the sheet",
+              (app.btn_session.options.get("text"), "session_started" in s.logs,
+               os.path.dirname(app.session.wav_path) == os.path.join(s.tmpdir, "voice_sessions")),
+              ("session_stop", True, True))
+
+        app._on_audio_ready(np.zeros(16000, dtype=np.float32))
+        check("push-to-talk audio is ignored while a session is listening", "transcribing" in statuses, False)
+
+        pump(3.0, until=lambda: len(app._session_records) == 3)
+        check("during the session every entry is recorded exactly as heard",
+              [r["text"] for r in app._session_records], heard)
+        check("...and nothing is written to the sheet", s.rows(), {})
+        check("...each one is logged with its preview", s.logs.count("session_heard"), 3)
+        check("the preview says what it would write, in order",
+              [app._preview_transcript(text)[0] for text in heard],
+              ["[製造番号=TR-90524]  巻線抵抗(Ω)=100", "", "絶縁抵抗(MΩ)=200  preview_next_row"])
+
+        transcript_path = app._session_transcript.path
+        app._toggle_session()
+        pump(3.0, until=lambda: bool(reviews))
+        records, wav = reviews[0] if reviews else ([], None)
+        check("when the session ends the review opens with every entry and the recording",
+              ([r["text"] for r in records], wav == app._session_wav and os.path.exists(wav)), (heard, True))
+        saved, saved_wav = session_review.load_transcript(transcript_path)
+        check("the transcript file holds the same entries, unedited, and points at the recording",
+              ([r["text"] for r in saved], saved_wav == wav), (heard, True))
+        check("stopping: button back to Start, still nothing in the sheet",
+              (app.btn_session.options.get("text"), app.btn_session.options.get("state"), s.rows()),
+              ("session_start", "normal", {}))
+    finally:
+        main.ListeningSession, main.ReviewWindow = real_session_class, real_review_class
+        s.close()
+
+
 # --------------------------------------------- the modules' own checks
 
 def test_module_self_checks():
     print("--- each module's built-in checks ---")
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
     for module in ["number_parser.py", "identifier_parser.py", "text_parser.py",
-                   "expected_values.py", "keyword_matcher.py"]:
+                   "expected_values.py", "keyword_matcher.py", "compute_device.py",
+                   "session_recorder.py", "session_review.py"]:
         proc = subprocess.run(
             [sys.executable, os.path.join(PROJECT_DIR, module)],
             cwd=PROJECT_DIR, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -432,6 +797,10 @@ if __name__ == "__main__":
     test_transcripts()
     test_rows()
     test_commands_and_numbers()
+    test_model_startup()
+    test_model_switch_failure()
+    test_window_size()
+    test_session()
     test_module_self_checks()
     failed = _results.count(False)
     print()
