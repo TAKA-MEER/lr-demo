@@ -151,6 +151,18 @@ A few things make this work:
   the last recognized value and no keyword is found in them — usually a
   field whose keyword was misheard beyond recovery — the log quotes that
   text instead of dropping it silently.
+- **Several units in one breath become separate rows.** If the speaker
+  never pauses long (the app then hears one long entry), a serial number
+  or date that comes up again with a different value — after values were
+  given for the previous unit — starts a new record. An ID corrected
+  before any value is given just replaces the first one.
+- **Corrections inside a sentence**: after いや / じゃなくて / 訂正 / 失礼,
+  the value that follows wins (「0.45、じゃなくて0.46」 → 0.46).
+- **Remarks may name measurements**: in 「備考として、励磁電流と温度上昇が
+  基準値を超えているため…」 the column names stay part of the remark; a
+  name only starts a new field when its value follows (「…判定は合格」).
+  A short value loses a trailing です (「正常です」 → 正常), a whole sentence
+  keeps it.
 - **Voice commands work mid-utterance, in order**: 「巻線抵抗は100です。
   次の行へ。巻線抵抗は200です。」 fills one row, moves on, fills the next.
   A command has to stand as its own clause, though — 次の行 buried inside
@@ -185,6 +197,14 @@ treats it as *no match*: the cleaned text is stored as heard and a log
 line flags it for you to check, instead of one of the two values being
 written as if it had been recognized. The same goes for a fragment that
 every value shares ("極性" on its own).
+
+**For a serial-number ID column**, "Expected values" holds the serial's
+letters instead: `TR` (or `TR-` to store TR-90525 with a hyphen; several,
+comma-separated, if more than one kind is in use). A serial heard with
+one letter off (DR90525, BR90525) or with no letters at all (90525) is
+then stored with those letters, and the log says so. It also keeps the
+recognition hint from repeating a misheard serial: without it, a first
+unit heard as DR90525 made Whisper hear DR for every unit after it.
 
 **For free-form text** (notes, names — anything without a fixed set of
 valid values), leave "Expected values" blank. The app falls back to
@@ -223,6 +243,10 @@ The app listens continuously, cuts what you say into entries at pauses
 recognizes each entry in the background while it keeps listening.
 Click **"■ Stop session"** to end it; it also ends by itself after the
 time limit (30 minutes by default — set it in Speech Settings).
+
+If you never pause for long, an entry is cut after 30 seconds at the
+latest — at the best short gap in its last few seconds, so a word or a
+number isn't split in half.
 
 **Nothing is written to the sheet during a session.** Each entry
 appears in the log exactly as it was heard, with a short preview of
@@ -278,7 +302,11 @@ What happens:
 2. The recording is split into individual entries automatically, based on
    pauses between them (roughly a 1.2 second gap counts as a break — say
    your entries with a deliberate short pause between them, the same way
-   you'd release and re-press the hotkey).
+   you'd release and re-press the hotkey). A stretch longer than 28
+   seconds with no such gap (a script read straight through) is cut at
+   its shortest breaks between sentences instead — Whisper hears 30
+   seconds at a time, and one long stretch made it skip whole sentences
+   at the joins.
 3. Each entry is transcribed and applied through the **exact same
    pipeline** as a live push-to-talk press — same keyword matching, same
    number/text/ID parsing, same noise cleanup and vocabulary priming.
@@ -537,13 +565,14 @@ what each of these does on your own PC and recordings.
   matching needs at least 3 digits and exactly one candidate row.
 - A purely numeric serial with leading zeros ("00123") is stored as the
   number 123.
-- **The `.voice_config.json` file must stay next to its matching `.xlsx`
-  file, with matching names.** If you rename or move the spreadsheet
-  without its config file, the app falls back to default keywords (the
-  column name itself, minus any "(unit)" suffix) — it'll tell you this in
-  the log ("No saved keyword config found...") rather than fail silently,
-  but you'll need to redo "Configure Keywords..." unless you put the
-  matching `.json` back in place.
+- **Keyword settings live in the `.voice_config.json` next to each
+  `.xlsx`.** A copy, a renamed file or next month's sheet has no such
+  file — but if its columns are the same as a workbook you've set up
+  before, the app takes the settings last saved for those columns (kept
+  in `column_settings.json` next to `main.py`) and says so in the log.
+  A workbook with new columns and no settings asks to set them up when
+  it's opened: until then every column is a number column and no row can
+  be found by its ID.
 - Vocabulary-hint priming (see above) is capped to a short prompt to stay
   safely within Whisper's internal context limit — a long list of
   keywords won't all make it into every single prompt, but your most
@@ -562,7 +591,7 @@ site, as transcribed by six Whisper model sizes, mistakes included —
 through the app's actual parsing and row logic against a temporary
 workbook, and checks what ends up in each cell. It also runs every
 module's built-in checks. It needs no microphone, speech model or
-window and takes a few seconds; the last line reads "75 of 75 checks
+window and takes a few seconds; the last line reads "92 of 92 checks
 passed" (the count grows as checks are added) when all is well. A
 `[FAIL]` line shows what was expected and what happened instead.
 
@@ -752,6 +781,16 @@ Excelファイルの該当する列に入力されます。音声認識は
 - **保存されなかった内容は通知されます。** 最後に認識された値の後に文が続き、
   その中にキーワードが見つからない場合（多くは、キーワードが復元できないほど
   聞き間違えられた項目です）、黙って捨てるのではなく、その文をログに表示します。
+- **1回の発話で複数台分を話しても、別々の行になります。** 長い間を置かずに
+  話し続けた場合（アプリは1つの長い発話として受け取ります）、前の台の値が
+  入った後に製造番号や日付が別の値で出てくると、新しい記録として扱います。
+  値を言う前にIDを言い直した場合は、最初のIDが置き換えられるだけです。
+- **文の途中での言い直し**：「いや」「じゃなくて」「訂正」「失礼」の後の値が
+  採用されます（「0.45、じゃなくて0.46」→ 0.46）。
+- **備考の中に測定項目名が入っていても大丈夫です**：「備考として、励磁電流と
+  温度上昇が基準値を超えているため…」の項目名は備考の一部として扱われ、
+  後ろに値が続く場合（「…判定は合格」）だけ新しい項目になります。短い値は
+  末尾の「です」を除き（「正常です」→ 正常）、文章はそのまま残します。
 - **音声コマンドは発話の途中でも順番どおりに実行されます。**「巻線抵抗は100
   です。次の行へ。巻線抵抗は200です。」は、1行を入力し、次の行へ移り、次の行を
   入力します。ただしコマンドは独立した句である必要があります。他の語の中に
@@ -781,6 +820,13 @@ Excelファイルの該当する列に入力されます。音声認識は
 しか近くありません）、アプリはこれを *一致なし* として扱います。どちらかの値を
 認識できたかのように書き込むのではなく、整形したテキストをそのまま保存し、確認を
 促すログを表示します。すべての値に共通する断片（「極性」だけ）の場合も同様です。
+
+**製造番号などのID列** では、「想定値」に製造番号の英字を入力します：`TR`
+（ハイフン付きの TR-90525 で保存する場合は `TR-`。複数の種類がある場合はカンマ区切り）。
+英字が1文字違って聞き取られた番号（DR90525、BR90525）や、英字なしで聞き取られた番号
+（90525）は、その英字を付けて保存され、ログにその旨が表示されます。また、聞き間違えた
+番号が認識のヒントとして繰り返されることもなくなります（設定がないと、1台目が
+DR90525 と聞き取られた場合、それ以降もすべて DR と聞き取られていました）。
 
 **自由記述のテキスト**（メモ、名前など、有効な値の固定リストがないもの）の
 場合は、「想定値」を空欄のままにします。するとアプリは一般的なクリーンアップに
@@ -815,6 +861,10 @@ Excelファイルの該当する列に入力されます。音声認識は
 基準）で発話を区切り、聞き取りを続けたまま各発話をバックグラウンドで認識します。
 **「■ セッション終了」** で終了します。制限時間（初期設定30分。音声認識設定で
 変更可能）に達した場合も自動的に終了します。
+
+長い間を置かずに話し続けた場合でも、発話は最長30秒で区切られます。区切る位置は
+直前数秒のうちで最も適した短い切れ目なので、単語や数値の途中で切れることは
+ありません。
 
 **セッション中は、シートに何も書き込まれません。** 各発話は聞き取ったとおりに
 ログに表示され、書き込まれる内容の短いプレビューと注意点が添えられます。例：
@@ -863,6 +913,9 @@ Excelファイルの該当する列に入力されます。音声認識は
 2. 録音は、項目間の間（ポーズ）に基づいて自動的に個々の項目に分割されます
    （おおよそ1.2秒の間が区切りとみなされます — ホットキーを離して押し直すのと
    同じように、項目と項目の間に意図的な短い間を置いて話してください）。
+   そのような間がないまま28秒を超える部分（原稿を続けて読み上げた場合など）は、
+   文と文の間の短い切れ目で分割されます。Whisperは30秒単位で聞き取るため、
+   長い部分をそのまま渡すと、つなぎ目で文がまるごと抜け落ちることがありました。
 3. 各項目は、リアルタイムのプッシュ・トゥ・トークと **まったく同じパイプライン**
    で文字起こしされ適用されます — 同じキーワード照合、同じ数値/テキスト/IDの
    解析、同じノイズ除去と語彙プライミングです。
@@ -1105,13 +1158,13 @@ Excelファイルの該当する列に入力されます。音声認識は
   必要です。
 - 先頭にゼロが付いた数字のみのシリアル番号（「00123」）は、数値の 123 として
   保存されます。
-- **`.voice_config.json` ファイルは、対応する `.xlsx` ファイルの隣に、名前を
-  一致させたまま置いておく必要があります。** 設定ファイルなしでスプレッドシートの
-  名前を変えたり移動したりすると、アプリは初期設定のキーワード（列名そのもの。
-  「（単位）」の接尾辞を除いたもの）にフォールバックします — 黙って失敗するのでは
-  なくログでその旨を知らせます（「保存されたキーワード設定が見つかりません...」）
-  が、対応する `.json` を元の場所に戻さない限り、「キーワード設定...」をやり直す
-  必要があります。
+- **キーワード設定は、各 `.xlsx` の隣の `.voice_config.json` に保存されます。**
+  コピーしたブック、名前を変えたブック、翌月の新しいシートにはこのファイルが
+  ありませんが、以前に設定したブックと列が同じであれば、その列に対して最後に
+  保存された設定（`main.py` の隣の `column_settings.json` に保存）が使われ、
+  ログにその旨が表示されます。新しい列のブックで設定がない場合は、開いたときに
+  設定するかどうかを尋ねます。設定するまでは、すべての列が数値列として扱われ、
+  IDで行を探すこともできません。
 - 語彙ヒントのプライミング（上記参照）は、Whisper の内部コンテキスト上限に
   安全に収まるよう、短いプロンプトに制限されています — 長いキーワードのリストが
   すべて毎回のプロンプトに入るわけではありませんが、直近に設定したキーワードが
@@ -1130,7 +1183,7 @@ python tests/field_test.py
 行の処理に通し、一時的なワークブックの各セルに何が入るかを確認します。あわせて
 各モジュールに組み込まれたチェックも実行します。マイク、音声認識モデル、
 ウィンドウは不要で、数秒で終わります。すべて正常なら最後の行に
-「75 of 75 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
+「92 of 92 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
 値と実際に書き込まれた値が表示されます。
 
 音声認識そのもの、ノイズ除去、録音の分割、GUI は対象外です。これらは実際の

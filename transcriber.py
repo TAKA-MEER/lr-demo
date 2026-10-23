@@ -11,7 +11,7 @@ understand Japanese.
 
 import numpy as np
 from faster_whisper import WhisperModel
-from audio_preprocess import clean_audio
+from audio_preprocess import clean_audio, fill_digital_silence
 from compute_device import (
     default_cpu_threads, resolve_model_name, gpu_status, GPU_OK,
 )
@@ -57,7 +57,7 @@ class Transcriber:
     def __init__(
         self, model_size="medium", language="ja",
         clean_audio_enabled=True, vad_enabled=True,
-        use_gpu=False, cpu_threads=None, noise_reduction=False,
+        use_gpu=False, cpu_threads=None, noise_reduction=False, fill_silence=False,
     ):
         """
         model_size: "tiny", "base", "small", "medium", "large-v3",
@@ -104,6 +104,9 @@ class Transcriber:
         self.clean_audio_enabled = clean_audio_enabled
         self.vad_enabled = vad_enabled
         self.noise_reduction = noise_reduction
+        # Fill gated (exactly silent) gaps with faint noise first — see
+        # audio_preprocess.fill_digital_silence.
+        self.fill_silence = fill_silence
 
         model_name = resolve_model_name(model_size)
         self.model = None
@@ -170,6 +173,8 @@ class Transcriber:
                           list alone — tools/accuracy_test.py).
         Returns the transcribed text as a string.
         """
+        if self.fill_silence:
+            audio_float32 = fill_digital_silence(audio_float32, sample_rate)
         if self.clean_audio_enabled:
             audio_float32 = clean_audio(audio_float32, sr=sample_rate,
                                         reduce_noise_enabled=self.noise_reduction)

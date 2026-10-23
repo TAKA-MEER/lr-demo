@@ -159,6 +159,11 @@ class ReviewWindow:
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._show_detail())
         self.tree.bind("<space>", lambda e: self.toggle(self.selected_index()))
 
+        for index, item in enumerate(self.items):
+            # An echo of the recognition hint is not something that was said.
+            if app._looks_like_hint_echo(item["text"]):
+                item["checked"] = False
+                item["echo"] = True
         for index in range(len(self.items)):
             self._recompute(index)
             self.tree.insert("", "end", iid=str(index), values=self._values(index), tags=self._tags(index))
@@ -171,6 +176,8 @@ class ReviewWindow:
 
     def _recompute(self, index):
         preview, notes = self.app._preview_transcript(self.text_of(index))
+        if self.items[index].get("echo") and self.items[index]["edited"] is None:
+            notes = [t("hint_echo")] + notes
         self.items[index]["preview"], self.items[index]["notes"] = preview, notes
 
     def _values(self, index):

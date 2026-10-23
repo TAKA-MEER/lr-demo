@@ -32,6 +32,7 @@ import importlib.util
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -91,6 +92,10 @@ sys.modules["faster_whisper"].WhisperModel = FakeWhisperModel
 
 import openpyxl  # noqa: E402
 import main  # noqa: E402
+
+# Settings the app remembers by column names go to a scratch file here,
+# so the user's own (in the app folder) never change what a test sees.
+main.COLUMN_SETTINGS_PATH = os.path.join(tempfile.mkdtemp(prefix="field_test_settings_"), "column_settings.json")
 import compute_device  # noqa: E402
 
 # The real transcriber.py (the name "transcriber" itself is a stand-in
@@ -431,8 +436,211 @@ def test_commands_and_numbers():
     s = Session()
     s.say("巻線抵抗は100です。備考は次の行程に進む前に再確認が必要です")
     check("次の行 inside 次の行程 is part of the remark, not a command", s.rows(),
-          {2: {"巻線抵抗(Ω)": 100, "備考": "次の行程に進む前に再確認が必要"}})
+          {2: {"巻線抵抗(Ω)": 100, "備考": "次の行程に進む前に再確認が必要です"}})
     s.close()
+
+    print("--- a whole session in one breath (second field test) ---")
+    # What Whisper wrote for the second field test, read with no long
+    # pauses, so the app received it as ONE entry: three units, 次の行へ
+    # written as 「次の下りへ」, 励磁電流 as 「冷磁電流」, a remark that names
+    # two measurements, and a correction with 取り消して.
+    heard = ("記録を開始します。本日の日付は2026年10月19日です。製造番号はTR-90525です。巻線抵抗は0.452Ωです。"
+             "絶縁抵抗は2000MΩ、変圧比は31.43です。極性は減極性、耐電圧試験は22kV、1分間で異常ありません。"
+             "冷磁電流は0.82Aです。損失は1250W、温度上昇は45℃でした。判定は合格です。備考、特になし、次の下りへ、"
+             "続いて、製造番号TR90526の測定結果を報告します。まず、巻線抵抗は0.448、絶縁抵抗は1800MΩでした"
+             "変圧比は31.42で、極性は減極性であることを確認しました耐電圧試験は22kVで問題なくクリアし、"
+             "励磁電流は0.79Aです損失は1190W、定格負荷時の温度上昇は47℃で、許容範囲内でした判定は合格とします"
+             "備考として、銘板の文字が一部かすれていますが、読み取りに支障はありません次の下りへ、製造番号はTR90527、"
+             "えーと、巻線抵抗は0.521です取り消して、巻線抵抗は0.512です絶縁抵抗は850メガオームです変圧比は31.45、"
+             "極性は過極性でした耐電圧試験は22キロボルトで異常なし、励磁電流は1.35アンペアとやや高めです。"
+             "損失は1480W、温度上昇は58度で、基準を超えています。判定は要再検査とします。備考として、"
+             "励磁電流と温度上昇が基準値を超えているため、再測定が必要です。記録を終了します。")
+    s = Session()
+    s.app._next_row = lambda: (s.app.excel.next_row(), setattr(s.app, "_pending_ids", []))
+    s.app._undo = lambda: s.app.excel.undo_last()
+    s.say(heard)
+    check("three units in one entry become three rows, each with its own values", s.rows(), {
+        2: {"日付": datetime.date(2026, 10, 19), "製造番号": "TR-90525", "巻線抵抗(Ω)": 0.452,
+            "絶縁抵抗(MΩ)": 2000, "変圧比": 31.43, "極性": "減極性", "耐電圧試験": 22, "励磁電流(A)": 0.82,
+            "損失(W)": 1250, "温度上昇(℃)": 45, "判定": "合格", "備考": "特になし"},
+        3: {"製造番号": "TR90526", "巻線抵抗(Ω)": 0.448, "絶縁抵抗(MΩ)": 1800, "変圧比": 31.42, "極性": "減極性",
+            "耐電圧試験": 22, "励磁電流(A)": 0.79, "損失(W)": 1190, "温度上昇(℃)": 47, "判定": "合格",
+            "備考": "銘板の文字が一部かすれていますが、読み取りに支障はありません"},
+        4: {"製造番号": "TR90527", "巻線抵抗(Ω)": 0.512, "絶縁抵抗(MΩ)": 850, "変圧比": 31.45, "極性": "加極性",
+            "耐電圧試験": 22, "励磁電流(A)": 1.35, "損失(W)": 1480, "温度上昇(℃)": 58, "判定": "要再検査",
+            "備考": "励磁電流と温度上昇が基準値を超えているため、再測定が必要です"},
+    })
+    s.close()
+
+    s = Session()
+    s.say("製造番号はTR-90525、いや、TR-90526です。巻線抵抗は0.45です。")
+    check("an ID corrected before any value is given just replaces it (no extra row)",
+          s.rows(), {2: {"製造番号": "TR-90526", "巻線抵抗(Ω)": 0.45}})
+    s.close()
+
+    # Sheet set up with only the date as an ID column (serial as a plain
+    # number, measurements as text) — the third field test's setup.
+    s = Session()
+    s.app.excel.key_columns = ["日付"]
+    s.say("本日の日付は2026年10月19日です。製造番号は90525です。巻線抵抗は0.452です。絶縁抵抗は2000。"
+          "判定は合格です。備考、特になし、次のくだりへ。続いて、製造番号90526の結果です。巻線抵抗は0.448、"
+          "絶縁抵抗は1800でした。変圧比は31.42です。判定は合格とします。巻線抵抗は0.5です。絶縁抵抗は850です。"
+          "判定は要再検査とします。")
+    check("without a serial ID column, a repeating set of columns still starts new rows "
+          "(and 「次のくだりへ」 is next row)",
+          [(r.get("製造番号"), r.get("巻線抵抗(Ω)"), r.get("判定")) for r in s.rows().values()],
+          [(90525, 0.452, "合格"), (90526, 0.448, "合格"), (None, 0.5, "要再検査")])
+    s.close()
+
+    s = Session()
+    check("an echo of the recognition hint is recognized as one (first live session)",
+          [s.app._looks_like_hint_echo(text) for text in
+           ("損失は基準値以下のいずれかです。", "判定は合格です。", "製造番号はTR-90525です。")],
+          [True, False, False])
+    s.close()
+
+    s = Session()
+    s.say("巻線抵抗は0.45、じゃなくて0.46です。判定は不合格、いや、合格です。")
+    check("a number or a fixed value corrected mid-sentence takes the corrected one",
+          s.rows(), {2: {"巻線抵抗(Ω)": 0.46, "判定": "合格"}})
+    s.close()
+
+    s = Session()
+    s.say("備考は傷あり、判定は合格です。")
+    check("a keyword followed by its value still ends a remark", s.rows(), {2: {"備考": "傷あり", "判定": "合格"}})
+    s.close()
+
+    # Fourth field test (import of the read-aloud script): 製造番号 is the
+    # only ID column and 日付 a plain column. Whisper lost 「励磁電流…判定は」
+    # of the first unit, and wrote 「えーと」 after the third serial as 「Aと」.
+    fourth = ("記録を開始します。本日の日付は2026年10月19日です。製造番号はTR90525です。巻線抵抗は0.452Ωです。"
+              "絶縁抵抗は2000MΩ。変圧比は31.43です。極性は減極性。耐電圧試験は22kV。1分間で異常ありません。"
+              "合格です。備考、特になし、続いて、製造番号TR90526の測定結果を報告します。まず巻線抵抗は0.448、"
+              "絶縁抵抗は1800MΩでした。変圧比は31.42で、極性は減極性であることを確認しました。"
+              "耐電圧試験は22kVで問題なくクリアし、励磁電流は0.79Aです損失は1190W、計画負荷時の温度上昇は47℃で、"
+              "都用範囲内でした判定は合格とします備考として、名番の文字が一部かすれていますが、読み取りに支障は"
+              "ありません製造番号はDR90527Aと、巻線抵抗は0.521です取り消して、巻線抵抗は0.512です"
+              "絶縁抵抗は850メガオームです変圧比は31.45、極性は加極性でした判定は要再検査とします。")
+    expected = [
+        (datetime.date(2026, 10, 19), "TR90525", 0.452, "合格", "特になし"),
+        (None, "TR90526", 0.448, "合格", "名番の文字が一部かすれていますが、読み取りに支障はありません"),
+        (None, "DR90527", 0.512, "要再検査", None),
+    ]
+    summary = lambda s: [(r.get("日付"), r.get("製造番号"), r.get("巻線抵抗(Ω)"), r.get("判定"), r.get("備考"))
+                         for r in s.rows().values()]
+    pieces = {
+        "one piece": [fourth],
+        "cut at pauses": re.sub(r"(合格です。|報告します。|確認しました。|範囲内でした|取り消して、)", r"\1|", fourth).split("|"),
+        "one sentence per piece": re.sub(r"(。|です(?!。))", r"\1|", fourth).split("|"),
+    }
+    for name, texts in pieces.items():
+        s = Session()
+        s.app.excel.key_columns = ["製造番号"]
+        s.app._next_row = lambda: (s.app.excel.next_row(), setattr(s.app, "_pending_ids", []))
+        s.app._undo = lambda: s.app.excel.undo_last()
+        s.say(*texts)
+        check(f"fourth field test, {name}: date stored as a date, a lone 「合格です」 is 判定, "
+              "values before the next serial stay on their unit, 「Aと」 is not part of the serial",
+              summary(s), expected)
+        s.close()
+
+    # Fifth field test (live session, external microphone), entry by
+    # entry as the session cut it: 「次の下へ」 with the り lost, and the
+    # last entry cut after 「…超えているため、」 by the 30 s limit.
+    entries = [
+        "記録を開始します。本日の日付は2026年10月19日です。製造番号はTR90525です。巻線抵抗は0.452Ωです。"
+        "絶縁抵抗は2000Ω。変圧比は31.43です。極性は減極性。耐電圧試験は22kV。",
+        "1分間で異常はありません。励磁電流は0.82アンテアです。損失は1250ワット。温度上昇は45度でした。"
+        "判定は合格です。備考、特になし。次の下へ。続いて、製造番号TR90526の測定結果を報告します。まず巻線抵抗は0.448",
+        "絶縁抵抗は1800MΩでした。変圧比は31.42で、極性は減極性であることを確認しました。",
+        "製造番号はTR90527、えーと、巻線抵抗は0.521です。取り消して、巻線抵抗は0.512です。",
+        "判定は要再検査とします。備考として、励磁電流と温度上昇が基準値を超えているため、",
+        "再測定が必要です。記録を終了します。",
+    ]
+    s = Session()
+    s.app.excel.key_columns = ["製造番号"]
+    s.app._next_row = lambda: (s.app.excel.next_row(), setattr(s.app, "_pending_ids", []))
+    s.app._undo = lambda: s.app.excel.undo_last()
+    s.say(*entries)
+    check("fifth field test: 「次の下へ」 is next row (not part of the remark), and a remark cut off "
+          "at the end of an entry is finished by the next one",
+          [(r.get("製造番号"), r.get("励磁電流(A)"), r.get("巻線抵抗(Ω)"), r.get("備考")) for r in s.rows().values()],
+          [("TR90525", 0.82, 0.452, "特になし"), ("TR90526", None, 0.448, None),
+           ("TR90527", None, 0.512, "励磁電流と温度上昇が基準値を超えているため、再測定が必要です")])
+    s.close()
+
+    # Import of the fifth test's recording: the cut fell between 「TR」 and
+    # its number. The date before the serial belongs to the new unit, not
+    # to the row we were on.
+    s = Session()
+    s.app.excel.key_columns = ["製造番号"]
+    s.say("製造番号はTR90001です。巻線抵抗は1です。",
+          "本日の日付は2026年10月19日です。製造番号はTR。",
+          "90525です。巻線抵抗は0.452Ωです。判定は合格です。")
+    check("serial letters at the end of one entry and its number at the start of the next make one "
+          "serial; the date said before it goes on the new row",
+          [(r.get("日付"), r.get("製造番号"), r.get("巻線抵抗(Ω)"), r.get("判定")) for r in s.rows().values()],
+          [(None, "TR90001", 1, None), (datetime.date(2026, 10, 19), "TR90525", 0.452, "合格")])
+    s.close()
+
+    # Sixth test: the fifth test's recording imported, cut where it paused
+    # — after 「DR」, after 「備考、」, inside 「支障を|ありません」 (the 28 s
+    # limit) — with TR set as 製造番号's expected value.
+    pieces = [
+        "記録を開始します。本日の日付は2026年10月19日です。製造番号はDR。",
+        "90525です。巻線抵抗は0.452Ωです。絶縁抵抗は2000MΩ。変圧比は31.43です。判定は合格です。備考、",
+        "特になし。次の行へ。続いて、製造番号DR90526の測定結果を報告します。まず巻線抵抗は0.448、",
+        "判定は合格とします備考として、名番の文字が一部かすれていますが、読み取りに支障を",
+        "ありません。次の行へ。製造番号は90527、えーと、巻線抵抗は0.521です。取り消して、巻線抵抗は0.512です。",
+        "判定は要再検査とします。備考として、励磁電流と温度上昇が基準値を超えているため、",
+        "えーと、再測定が必要です。記録を終了します。",
+    ]
+    s = Session()
+    s.app.excel.key_columns = ["製造番号"]
+    s.app.expected_values["製造番号"] = ["TR"]
+    s.app._next_row = lambda: (s.app.excel.next_row(), setattr(s.app, "_pending_ids", []))
+    s.app._undo = lambda: s.app.excel.undo_last()
+    s.say(*pieces)
+    check("sixth field test: serial letters set to TR fix DR and a bare number; a remark whose words "
+          "start the next piece (after 「備考、」, mid-sentence, after 「、」) is completed",
+          [(r.get("製造番号"), r.get("巻線抵抗(Ω)"), r.get("判定"), r.get("備考")) for r in s.rows().values()],
+          [("TR90525", 0.452, "合格", "特になし"),
+           ("TR90526", 0.448, "合格", "名番の文字が一部かすれていますが、読み取りに支障をありません"),
+           ("TR90527", 0.512, "要再検査", "励磁電流と温度上昇が基準値を超えているため、再測定が必要です")])
+    check("sixth field test: the hint names the serial with the set letters, not the misheard ones",
+          "製造番号はTR90527です。" in (s.app._style_hint() or ""), True)
+    s.close()
+
+    # Seventh test: the same recording imported again, transcribed almost
+    # perfectly — 「…判定は合格です。備考。」 then 「特になし。次の下りへ。…」.
+    s = Session()
+    s.app.excel.key_columns = ["製造番号"]
+    s.app.expected_values["製造番号"] = ["TR-"]
+    s.app._next_row = lambda: (s.app.excel.next_row(), setattr(s.app, "_pending_ids", []))
+    s.app._undo = lambda: s.app.excel.undo_last()
+    s.say("記録を開始します。本日の日付は2026年10月19日です。製造番号はTR-。",
+          "90525です。巻線抵抗は0.452Ωです。判定は合格です。備考。",
+          "特になし。次の下りへ。続いて、製造番号TR-90526の測定結果を報告します。まず、巻線抵抗は0.448。")
+    check("seventh field test: 「備考。」 with its words in the next piece; serial letters with a hyphen",
+          [(r.get("製造番号"), r.get("巻線抵抗(Ω)"), r.get("判定"), r.get("備考")) for r in s.rows().values()],
+          [("TR-90525", 0.452, "合格", "特になし"), ("TR-90526", 0.448, None, None)])
+    s.close()
+
+    # A copy of the workbook (same columns) starts with the settings made
+    # for the original, instead of none.
+    folder = tempfile.mkdtemp(prefix="field_test_copy_")
+    shared_settings, main.COLUMN_SETTINGS_PATH = main.COLUMN_SETTINGS_PATH, os.path.join(folder, "settings.json")
+    original, copy = os.path.join(folder, "voice1.xlsx"), os.path.join(folder, "copy", "voice1.xlsx")
+    os.makedirs(os.path.dirname(copy))
+    main.save_config(original, {c: [c] for c in COLUMNS}, "`", ["製造番号"], ["極性", "判定", "備考"],
+                     {"製造番号": ["TR"]}, {})
+    _a, _h, keys, texts, expected, _r, found = main.load_config(copy, COLUMNS)
+    check("a workbook with the same columns but no settings of its own gets the ones last saved",
+          (keys, texts, expected, found), (["製造番号"], ["極性", "判定", "備考"], {"製造番号": ["TR"]}, ("copied", "voice1.xlsx")))
+    _a, _h, keys, _t, _e, _r, found = main.load_config(os.path.join(folder, "other.xlsx"), ["A", "B"])
+    check("a workbook with other columns does not", (keys, found), ([], False))
+    main.COLUMN_SETTINGS_PATH = shared_settings
+    shutil.rmtree(folder, ignore_errors=True)
 
     print("--- numbers ---")
     s = Session()
@@ -536,7 +744,7 @@ def test_model_startup():
           s.app._style_hint(),
           f"本日の日付は{today.year}年{today.month}月{today.day}日。製造番号はTR-90523です。巻線抵抗は120です。"
           "極性は減極性、加極性のいずれかです。判定は合格、不合格、要再検査のいずれかです。"
-          "絶縁抵抗、変圧比、耐電圧試験、励磁電流、損失、温度上昇、備考。")
+          "絶縁抵抗、変圧比、耐電圧試験、励磁電流、損失、温度上昇、備考。次の行へ。")
     s.close()
     s = Session()
     check("on an empty sheet it still gives today's date and the valid values",
@@ -617,6 +825,7 @@ def test_model_switch_failure():
         app.transcriber = None
         app.cpu_threads = None
         app.noise_reduction = False
+        app.fill_silence = False
 
         working = {"model_size": "large-v3", "clean_audio": True, "vad_enabled": True, "use_gpu": False}
         app.speech_settings = dict(working)
@@ -816,7 +1025,7 @@ def test_session():
 def test_module_self_checks():
     print("--- each module's built-in checks ---")
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
-    for module in ["number_parser.py", "identifier_parser.py", "text_parser.py",
+    for module in ["number_parser.py", "identifier_parser.py", "text_parser.py", "audio_segmenter.py",
                    "expected_values.py", "keyword_matcher.py", "compute_device.py",
                    "session_recorder.py", "session_review.py"]:
         proc = subprocess.run(

@@ -70,6 +70,29 @@ def normalize_peak(audio, target_peak=0.9):
     return (audio * (target_peak / peak)).astype(np.float32)
 
 
+def fill_digital_silence(audio, sample_rate=16000, min_ms=10, level=0.002, seed=0):
+    """
+    Some laptop microphones (or Windows "audio enhancements") gate the
+    signal between words down to exact digital zero. Whisper was trained
+    on natural recordings, which always have a faint background, and the
+    hard on/off edges of gated audio can throw it off. This puts a faint
+    steady noise (about -54 dBFS) into stretches of exact silence longer
+    than min_ms; everything else is untouched.
+    """
+    audio = np.asarray(audio, dtype=np.float32)
+    silent = np.abs(audio) < 1e-5
+    if not silent.any():
+        return audio
+    min_len = int(sample_rate * min_ms / 1000)
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], silent.astype(np.int8), [0]))))
+    out = audio.copy()
+    rng = np.random.default_rng(seed)
+    for start, end in zip(edges[::2], edges[1::2]):
+        if end - start >= min_len:
+            out[start:end] = rng.normal(0.0, level, end - start).astype(np.float32)
+    return out
+
+
 def preprocess(audio, sample_rate=16000, enable_noise_reduction=True):
     """Runs the full cleanup pipeline. `enable_noise_reduction` can be
     turned off (e.g. for quiet environments, or if it's over-smoothing

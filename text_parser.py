@@ -46,10 +46,16 @@ def parse_text_value(text):
             cleaned = cleaned[1:]
     cleaned = _LEADING_PUNCT_RE.sub("", cleaned)
 
-    prev = None
-    while prev != cleaned:
-        prev = cleaned
-        cleaned = _TRAILING_FILLER_RE.sub("", cleaned)
+    # A short value loses its copula (「正常です」 -> 正常); a whole sentence
+    # — a remark — keeps it (「…再測定が必要です」), only its full stop goes.
+    core = cleaned.rstrip("。、,， \u3000")
+    if "、" in core or len(core) > 15:
+        cleaned = core
+    else:
+        prev = None
+        while prev != cleaned:
+            prev = cleaned
+            cleaned = _TRAILING_FILLER_RE.sub("", cleaned)
 
     cleaned = cleaned.strip()
     return cleaned if cleaned else None
@@ -65,14 +71,33 @@ def trim_lead_in(text):
     if not text:
         return text
     cut = text.rfind("。")
-    return text if cut == -1 else text[:cut + 1]
+    if cut != -1:
+        return text[:cut + 1]
+    # 「1190W、定格負荷時の」+ 温度上昇: a short phrase ending in の after the
+    # last comma describes the NEXT keyword, not this value.
+    body = text.rstrip(" 、,，\u3000")
+    comma = max(body.rfind("、"), body.rfind(","), body.rfind("，"))
+    if comma != -1:
+        tail = body[comma + 1:].strip(" 、,\u3000")
+        if (tail.endswith("の") and 0 < len(tail) <= 10) or tail in _TRANSITIONS:
+            return body[:comma]
+    return text
+
+
+# Words that open the next part of a report rather than end this value.
+_TRANSITIONS = {"続いて", "次に", "まず", "最後に", "したがって", "従って", "それから", "では", "えーと", "えっと"}
 
 
 if __name__ == "__main__":
     for text, expected in [
         ("は傷あり。再塗装が必要です。最後に", "は傷あり。再塗装が必要です。"),
         ("は田中さん ", "は田中さん "),
-        ("は基準値以下に収まっており、定格負荷時の", "は基準値以下に収まっており、定格負荷時の"),
+        ("は基準値以下に収まっており、定格負荷時の", "は基準値以下に収まっており"),
+        ("は1190W、定格負荷時の", "は1190W"),
+        ("は外装に傷あり、塗装の", "は外装に傷あり"),
+        ("は傷あり、要観察", "は傷あり、要観察"),
+        ("、特になし、続いて", "、特になし"),
+        ("、特になし、続いて、", "、特になし"),
     ]:
         result = trim_lead_in(text)
         status = "OK" if result == expected else "CHECK"
@@ -83,6 +108,10 @@ if __name__ == "__main__":
          "外装に微小なかすり傷がありますが、性能には全く影響ありません"),
         ("については特になしです", "特になし"),
         ("ですが、再塗装が必要です", "再塗装が必要"),
+        # A whole sentence keeps its ending; only trailing punctuation goes.
+        ("として、励磁電流と温度上昇が基準値を超えているため、再測定が必要です。",
+         "励磁電流と温度上昇が基準値を超えているため、再測定が必要です"),
+        ("、特になし、", "特になし"),
         ("は会議延期です", "会議延期"),
         (" 田中さんです。", "田中さん"),
         ("は正常です", "正常"),

@@ -75,6 +75,9 @@ def _katakana_to_letters(run):
     return "".join(letters) or None
 
 
+_FILLER_AFTER_CODE_RE = re.compile(r"(\d)\s*[Aa][ー-]?と(?=$|[、,。\s])")
+
+
 def parse_code(text):
     """
     Finds an alphanumeric code (letters + digits, e.g. a serial number) in
@@ -89,6 +92,9 @@ def parse_code(text):
     normalized = unicodedata.normalize("NFKC", text)
     for ch in _HYPHEN_CHARS:
         normalized = normalized.replace(ch, "-")
+    # 「えーと」 straight after the number is often written 「Aと」 —
+    # 「DR90527Aと、巻線抵抗は…」 is DR90527, not DR90527A.
+    normalized = _FILLER_AFTER_CODE_RE.sub(r"\1", normalized)
 
     for m in _CODE_TOKEN_RE.finditer(normalized):
         token = m.group(0)
@@ -102,6 +108,24 @@ def parse_code(text):
             digits = "".join(_KANJI_DIGITS.get(ch, ch) for ch in m.group(2))
             return (letters + digits).upper()
     return None
+
+
+_PREFIX_ONLY_RE = re.compile(r"^(?:は|も|:)?\s*([A-Za-z]{1,4}|[ァ-ヴー]+)\s*(?:-|の)?\s*(?:です)?[。、,.\s]*$")
+
+
+def parse_code_prefix(text):
+    """The letters of a serial number said without its number — 「はTR。」
+    when the digits went into the next entry, or were not heard at all.
+    "TR", or None if `text` is anything else."""
+    if not text:
+        return None
+    m = _PREFIX_ONLY_RE.match(unicodedata.normalize("NFKC", text).strip())
+    if not m:
+        return None
+    letters = m.group(1)
+    if not letters.isascii():
+        letters = _katakana_to_letters(letters)
+    return letters.upper() if letters else None
 
 
 def canonical_id(value):
@@ -284,11 +308,17 @@ if __name__ == "__main__":
         ("は、ir、10.524で、", ("number", 10.524)),
         ("ナンバー5", ("number", 5.0)),
         ("2026年10月5日", ("date", datetime.date(2026, 10, 5))),
+        ("はDR90527Aと、", ("text", "DR90527")),
+        ("はTR-90527Aです", ("text", "TR-90527A")),
     ]
     for text, expected in code_tests:
         result = parse_identifier(text)
         status = "OK" if result == expected else "CHECK"
         print(f"[{status}] parse_identifier({text!r}) = {result!r} (expected {expected!r})")
+    for text, expected in [("はTR。", "TR"), ("はティーアール、", "TR"), ("はTR-", "TR"), ("はTR90525", None),
+                           ("は特になし", None), ("", None)]:
+        got = parse_code_prefix(text)
+        print(f"[{'OK' if got == expected else 'CHECK'}] parse_code_prefix({text!r}) = {got!r} (expected {expected!r})")
     for a, b, same in [("TR-90524", "tr90524", True), ("TR-90524", "DR90524", False)]:
         got = canonical_id(a) == canonical_id(b)
         print(f"[{'OK' if got == same else 'CHECK'}] canonical_id({a!r}) == canonical_id({b!r}) -> {got}")

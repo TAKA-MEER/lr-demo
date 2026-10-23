@@ -40,8 +40,18 @@ class EntrySplitter:
       pad_ms: audio kept before and after the speech, so the first and
           last syllables aren't clipped
       max_entry_s: an entry that runs this long without a pause is cut
-          anyway (someone talking continuously nearby)
+          anyway (someone talking continuously nearby, or a speaker who
+          never pauses for long) — at the best short pause in its last
+          few seconds, so a word or a number isn't split in half
     """
+
+    # How far back to look for a short pause when an entry has to be cut,
+    # and the shortest dip that counts as one (64 ms).
+    # (A gap of 64 ms turned out to occur inside numbers — 「0.|82」 in the
+    # first live session — so a gap has to be ~0.13 s, and the longest one
+    # in the last 20 s is used: between sentences, not between syllables.)
+    CUT_SEARCH_S = 20
+    MIN_CUT_FRAMES = 4
 
     def __init__(self, speech_prob, threshold=0.5, release=0.35, min_silence_ms=1200,
                  min_speech_ms=300, pad_ms=200, max_entry_s=30):
@@ -56,6 +66,7 @@ class EntrySplitter:
 
     def _reset(self):
         self._entry = None          # list of frames while inside an entry
+        self._probs = []            # speech probability of each of those frames
         self._speech = 0
         self._silence_run = 0
 
@@ -74,6 +85,7 @@ class EntrySplitter:
             if p >= self.threshold:
                 self._entry_start_frame = self.frames_fed - 1 - len(self._preroll)
                 self._entry = list(self._preroll) + [frame]
+                self._probs = [0.0] * len(self._preroll) + [p]
                 self._preroll.clear()
                 self._speech, self._silence_run = 1, 0
             else:
@@ -81,6 +93,7 @@ class EntrySplitter:
             return None
 
         self._entry.append(frame)
+        self._probs.append(p)
         if p >= self.threshold:
             self._speech += 1
             self._silence_run = 0
@@ -91,8 +104,44 @@ class EntrySplitter:
             keep = len(self._entry) - self._silence_run + self.pad_frames
             return self._finish(self._entry[:keep])
         if len(self._entry) >= self.max_frames:
-            return self._finish(self._entry)
+            return self._cut_long_entry()
         return None
+
+    def _cut_long_entry(self):
+        """Cuts an over-long entry at the middle of the longest dip in
+        speech within its last CUT_SEARCH_S seconds; what follows the cut
+        carries on as the next entry. Without any dip, cuts right here."""
+        search_from = max(1, len(self._entry) - int(self.CUT_SEARCH_S * 1000 / FRAME_MS))
+        best_start, best_length, run_start = None, 0, None
+        for index in range(search_from, len(self._entry)):
+            if self._probs[index] < self.threshold:
+                if run_start is None:
+                    run_start = index
+                length = index - run_start + 1
+                if length > best_length:
+                    best_start, best_length = run_start, length
+            else:
+                run_start = None
+        if best_length >= self.MIN_CUT_FRAMES:
+            cut = best_start + best_length // 2
+        else:
+            # The detector saw no pause (it can stay "in speech" through
+            # the breaths of someone reading on): cut at the quietest moment.
+            from audio_segmenter import quietest_point
+            quiet = quietest_point(self._entry[search_from:])
+            if quiet is None:
+                return self._finish(self._entry)
+            cut = search_from + quiet
+        head, tail = self._entry[:cut], self._entry[cut:]
+        tail_probs = self._probs[cut:]
+        start_frame = self._entry_start_frame
+        entry = self._finish(head)
+        # The rest is the beginning of the next entry, still being spoken.
+        self._entry, self._probs = tail, tail_probs
+        self._entry_start_frame = start_frame + cut
+        self._speech = sum(1 for q in tail_probs if q >= self.threshold)
+        self._silence_run = 0
+        return entry
 
     def flush(self):
         """End of the session: whatever is still being said is an entry."""
@@ -277,7 +326,29 @@ if __name__ == "__main__":
     check("a short 0.5 s pause inside a sentence doesn't cut it",
           split([(1, 0), (2, 1), (0.5, 0), (2, 1), (2, 0)]), [4.8])
     check("a 0.1 s click is not an entry", split([(1, 0), (0.1, 1), (2, 0)]), [])
-    check("continuous talk is cut every 30 s", split([(65, 1)]), [30.0, 30.0, 5.0])
+    check("continuous talk with no dip at all is cut every 30 s", split([(65, 1)]), [30.0, 30.0, 5.0])
+    # Like the second field test: sentences separated by ~0.4 s, never a
+    # 1.2 s pause. Each "sentence" here is 4.6 s, so the 30 s limit falls
+    # in the middle of one; the cut moves back to the dip before it.
+    talk = []
+    for _ in range(12):
+        talk += [(4.6, 1), (0.4, 0)]
+    lengths, starts = split(talk, with_starts=True)
+    dips, t = [], 0.0          # where the 0.4 s gaps really are, in 32 ms frames
+    for seconds, speech in talk:
+        length = int(seconds * 1000 / FRAME_MS) * FRAME_MS / 1000
+        if not speech:
+            dips.append((t, t + length))
+        t += length
+    check("a speaker who never pauses long: every cut falls inside a short gap, never mid-word",
+          (len(lengths) > 1, all(any(a <= s <= b for a, b in dips) for s in starts[1:]), max(lengths) <= 30.0),
+          (True, True, True))
+    check("...and no speech is lost", sum(lengths) >= t - 0.4, True)
+    # A 0.1 s pause inside a number (「0.|82」) must not be chosen over the
+    # 0.4 s gap between sentences a few seconds earlier.
+    lengths, starts = split([(20, 1), (0.4, 0), (8, 1), (0.1, 0), (5, 1), (1.5, 0)], with_starts=True)
+    check("a long entry is cut at the sentence gap, not at a tiny pause inside a number",
+          round(starts[1], 1), 20.2)
     check("speech still going when the session stops is kept", split([(1, 0), (3, 1)]), [3.2])
 
     # A whole session against a fake input stream.

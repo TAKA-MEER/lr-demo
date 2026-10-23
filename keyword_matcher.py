@@ -176,10 +176,20 @@ def _fuzzy_fill_gaps(transcript, alias_map, matches, max_window=4):
 
     matched_columns = {column for _s, _e, column in matches}
     targets = {}  # alias reading -> set of columns
+    # Columns already heard exactly elsewhere in the utterance can come up
+    # again (a long entry covering several units), but then only an
+    # identical pronunciation of a longer keyword counts (冷磁電流 for
+    # 励磁電流), never a near miss.
+    identical_only = set()
+    written_forms = {}  # column -> its aliases as written
     for alias, column in alias_map.items():
-        if column in matched_columns:
-            continue
         alias_reading = _strip_punct(reading(alias))
+        written_forms.setdefault(column, set()).add(alias)
+        if column in matched_columns:
+            if len(alias_reading) >= 4:
+                targets.setdefault(alias_reading, set()).add(column)
+                identical_only.add(alias_reading)
+            continue
         if len(alias_reading) >= 3:
             targets.setdefault(alias_reading, set()).add(column)
     targets = {r: next(iter(cols)) for r, cols in targets.items() if len(cols) == 1}
@@ -200,7 +210,13 @@ def _fuzzy_fill_gaps(transcript, alias_map, matches, max_window=4):
             if not window_reading:
                 continue
             for alias_reading, column in targets.items():
-                allowed = len(alias_reading) // 6
+                allowed = 0 if alias_reading in identical_only else len(alias_reading) // 6
+                if alias_reading in identical_only and any(
+                        form in transcript[start:end].lower() for form in written_forms[column]):
+                    # The keyword itself, written normally — an occurrence
+                    # the exact matcher deliberately set aside (極性 inside
+                    # 加極性), not a homophone.
+                    continue
                 if abs(len(window_reading) - len(alias_reading)) > allowed:
                     continue
                 dist = edit_distance(window_reading, alias_reading)
@@ -332,7 +348,15 @@ def split_into_segments(transcript, alias_map, allow_fuzzy=True, with_spans=Fals
 # Voice commands that aren't column keywords
 COMMAND_NEXT_ROW = {
     "next row", "new row", "new entry", "next entry",
-    "次の行", "次の行へ", "次へ", "次の項目", "つぎのぎょう", "つぎへ",
+    "次へ", "次の項目", "つぎへ",
+} | {
+    # 次の行(へ) in every spelling Whisper uses: kanji or kana for each
+    # part, and 行 also read くだり (「次の下りへ」「次のくだりへ」「つぎのくだりへ」
+    # all came up in the field tests, and 「次の下へ」 with the り lost).
+    # Only as a clause of its own, so 「次の下限値」 is not a command.
+    first + "の" + row
+    for first in ("次", "つぎ")
+    for row in ("行", "ぎょう", "下り", "くだり", "下")
 }
 COMMAND_UNDO = {
     "undo", "clear that", "clear last", "undo that",
@@ -406,10 +430,17 @@ def split_on_commands(transcript):
     if not occurrences:
         return [("text", transcript)], []
 
+    def ends_clause(end, tail_end):
+        # Followed by a pause or the end — or said with へ (「次の行へ製造番号…」,
+        # the 、 dropped): 「次の行程」「次の下限値」 are words, not commands.
+        return (tail_end == len(text) or text[tail_end] in _PUNCT_CHARS
+                or (tail_end > end and text[end] == "へ"))
+
     first_start, first_end, first_command, _phrase = occurrences[0]
     first_tail_end = _COMMAND_TAIL_RE.match(text, first_end).end()
     leftover = _strip_punct(text[:first_start]) + _strip_punct(text[first_tail_end:])
-    if len(leftover) <= _COMMAND_ONLY_SLACK_CHARS:
+    if len(leftover) <= _COMMAND_ONLY_SLACK_CHARS and (
+            first_tail_end == len(text) or text[first_tail_end] in _PUNCT_CHARS):
         return [("command", first_command)], []
 
     parts = []
@@ -421,8 +452,7 @@ def split_on_commands(transcript):
             start == 0 or text[start - 1] in _PUNCT_CHARS or before.endswith(_CLAUSE_ENDINGS)
         )
         tail_end = _COMMAND_TAIL_RE.match(text, end).end()
-        ends_clause = tail_end == len(text) or text[tail_end] in _PUNCT_CHARS
-        if not (starts_clause and ends_clause):
+        if not (starts_clause and ends_clause(end, tail_end)):
             ignored.append(phrase)
             continue
         if transcript[cursor:start].strip(_PUNCT_CHARS):
@@ -525,6 +555,10 @@ if __name__ == "__main__":
     check("phrase inside another word is not a command",
           split_on_commands("備考は次の行程に進む前に再確認が必要です"),
           ([("text", "備考は次の行程に進む前に再確認が必要です")], ["次の行"]))
+    check("a short clip starting with a word that contains the phrase is not a command either",
+          split_on_commands("次の下限値は5です"), ([("text", "次の下限値は5です")], ["次の下"]))
+    check("「次の行へ」 with the 、 after it dropped is still a command",
+          split_on_commands("次の行へ製造番号はTR1"), ([("command", "next_row"), ("text", "製造番号はTR1")], []))
     check("garbled text containing the phrase is not a command",
           split_on_commands("経済、次の行長も、両判にないですが、スタガって、最終的な反県は、大学を押します。"),
           ([("text", "経済、次の行長も、両判にないですが、スタガって、最終的な反県は、大学を押します。")], ["次の行"]))

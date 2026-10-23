@@ -12,6 +12,10 @@ __pycache__/
 
 # Local app state and user data (each user gets their own)
 app_settings.json
+column_settings.json
+*.voice_config.json
+*.voice_config.json.bak
+voice_sessions/
 *.xlsx
 *.xls
 !sample*.xlsx

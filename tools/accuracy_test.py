@@ -117,6 +117,9 @@ CONFIGS = [
     # app builds (sentence hint from a sheet whose previous record is
     # TR-90523), using the cleanup settings in app_settings.json.
     ("K  the app as it is now (its own code and hints)", "app", "app", 5),
+    # As K, with gated (exactly silent) gaps filled with faint noise first
+    # — for microphones whose driver cuts the signal to zero between words.
+    ("L  as K + faint noise in gated silent gaps", "app+fill", "app", 5),
 ]
 
 
@@ -273,6 +276,11 @@ def main_():
                "full": [clean_audio(s, sr=16000) for s in segments]}
 
     configs = [c for c in CONFIGS if not (args.fake_model and c[2] == "app")]
+    from audio_preprocess import fill_digital_silence
+    zero_share = float((abs(audio) < 1e-5).mean())
+    if zero_share > 0.02:
+        print(f"Note: {zero_share * 100:.0f}% of this recording is exact digital silence — the microphone "
+              "or Windows is gating the signal between words (see config L).\n")
     if args.only:
         wanted = {x.strip().upper() for x in args.only.split(",")}
         configs = [c for c in configs if c[0].split()[0] in wanted]
@@ -291,26 +299,35 @@ def main_():
         texts = []
         if hint == "app":
             app_hint = app_style_hint()
+            tr.fill_silence = cleanup == "app+fill"
             for chunk in segments:
                 texts.append(tr.transcribe(chunk, vocabulary_hint=vocabulary_hint(), style_hint=app_hint))
+            tr.fill_silence = False
         else:
             for chunk in cleaned[cleanup]:
                 segs, _info = model.transcribe(chunk, **kwargs)
                 texts.append("".join(s.text.strip() for s in segs).strip())
         seconds = time.perf_counter() - started
         cer = char_errors(reference, "".join(texts))
-        right, wrong = score_fields(texts)
+        if args.reference:
+            # Field scores belong to the field-test record only.
+            right, wrong = None, []
+            fields_text = ""
+        else:
+            right, wrong = score_fields(texts)
+            fields_text = f"   fields right {right}/8"
         results.append((name, cer, right, seconds, wrong))
-        print(f"{name}\n    characters wrong {cer * 100:5.1f}%   fields right {right}/8   {seconds:4.1f} s"
+        print(f"{name}\n    characters wrong {cer * 100:5.1f}%{fields_text}   {seconds:4.1f} s"
               + (f"   wrong: {', '.join(wrong)}" if wrong else ""))
-        report.append(f"== {name}\ncharacters wrong {cer * 100:.1f}%  fields {right}/8  {seconds:.1f}s  "
+        report.append(f"== {name}\ncharacters wrong {cer * 100:.1f}%{fields_text}  {seconds:.1f}s  "
                       f"wrong: {', '.join(wrong) or '-'}\n" + "\n".join(texts) + "\n")
 
-    best = min(results, key=lambda r: (-r[2], r[1]))
+    best = min(results, key=lambda r: (-(r[2] or 0), r[1]))
     print(f"\nBest: {best[0]}")
     print("Summary (copy these lines back):")
     for name, cer, right, seconds, wrong in results:
-        print(f"  {name.split()[0]}  cer={cer * 100:.1f}%  fields={right}/8  time={seconds:.1f}s")
+        fields = f"  fields={right}/8" if right is not None else ""
+        print(f"  {name.split()[0]}  cer={cer * 100:.1f}%{fields}  time={seconds:.1f}s")
 
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "accuracy_results.txt")
     with open(out, "w", encoding="utf-8") as f:

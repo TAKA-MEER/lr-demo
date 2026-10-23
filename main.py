@@ -23,6 +23,7 @@ import queue
 import re
 import threading
 import time
+import unicodedata
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 import tkinter.font as tkfont
@@ -32,11 +33,11 @@ from i18n import t
 from excel_manager import ExcelManager
 from keyword_matcher import (
     build_alias_map, split_into_segments, split_on_commands, unassigned_tail,
-    is_session_marker_only,
+    is_session_marker_only, strip_session_markers,
     COMMAND_NEXT_ROW, COMMAND_UNDO,
 )
 from number_parser import parse_number
-from identifier_parser import parse_identifier, parse_date, id_prefix
+from identifier_parser import parse_identifier, parse_date, parse_code, id_prefix, canonical_id, parse_code_prefix
 from text_parser import parse_text_value, trim_lead_in
 from expected_values import match_expected_value, match_expected_value_at_keyword
 from recorder import PushToTalkRecorder
@@ -103,12 +104,43 @@ def _default_alias(header):
     return (stripped or header).lower()
 
 
+# Keyword settings remembered by the set of column names, so a copy of a
+# workbook (or next month's sheet with the same columns) starts with the
+# settings already made instead of every column a plain number column.
+COLUMN_SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "column_settings.json")
+
+
+def _columns_signature(headers):
+    return "|".join(sorted(str(h) for h in headers))
+
+
+def _remembered_settings():
+    try:
+        with open(COLUMN_SETTINGS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def load_config(xlsx_path, headers):
+    """The keyword settings for a workbook. found_config is True if the
+    workbook has its own settings file, ("copied", workbook name) if
+    settings were taken from another workbook with the same columns, and
+    False if there were none."""
     path = config_path_for(xlsx_path)
+    headers = list(headers)
     found_config = os.path.exists(path)
+    data = None
     if found_config:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
+    elif headers:
+        remembered = _remembered_settings().get(_columns_signature(headers))
+        if isinstance(remembered, dict):
+            data = remembered
+            found_config = ("copied", remembered.get("source", ""))
+    if data is not None:
         aliases = data.get("aliases", {})
         hotkey = data.get("hotkey", DEFAULT_HOTKEY)
         key_columns = data.get("key_columns", [])
@@ -131,12 +163,21 @@ def load_config(xlsx_path, headers):
 
 def save_config(xlsx_path, aliases, hotkey, key_columns, text_columns, expected_values, expected_ranges):
     path = config_path_for(xlsx_path)
+    config = {
+        "aliases": aliases, "hotkey": hotkey,
+        "key_columns": key_columns, "text_columns": text_columns,
+        "expected_values": expected_values, "expected_ranges": expected_ranges,
+    }
     with open(path, "w", encoding="utf-8") as f:
-        json.dump({
-            "aliases": aliases, "hotkey": hotkey,
-            "key_columns": key_columns, "text_columns": text_columns,
-            "expected_values": expected_values, "expected_ranges": expected_ranges,
-        }, f, indent=2)
+        json.dump(config, f, indent=2)
+    # Also remembered for any other workbook with the same columns.
+    remembered = _remembered_settings()
+    remembered[_columns_signature(aliases)] = dict(config, source=os.path.basename(xlsx_path))
+    try:
+        with open(COLUMN_SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(remembered, f, indent=2, ensure_ascii=False)
+    except OSError:
+        pass
 
 
 class App:
@@ -166,6 +207,7 @@ class App:
         # Spectral noise reduction is off unless "noise_reduction": true is
         # in app_settings.json — see Transcriber for why.
         self.noise_reduction = settings.get("noise_reduction", False) is True
+        self.fill_silence = settings.get("fill_silence", False) is True
         # Hands-free session (see _toggle_session): time limit, whether
         # to beep after each entry, and the session currently running.
         try:
@@ -202,6 +244,9 @@ class App:
         # the last ID-only utterance (see _apply_fields / _go_to_row).
         self._voice_created_row = None
         self._pending_ids = []
+        # (row, column) of a free-text value left unfinished at the end of
+        # the last entry (see _apply_fields / _continuation_step).
+        self._open_text = None
         self.expected_ranges = {}
         self.alias_map = {}
         self.hotkey = DEFAULT_HOTKEY
@@ -438,6 +483,7 @@ class App:
                 use_gpu=use_gpu,
                 cpu_threads=self.cpu_threads,
                 noise_reduction=self.noise_reduction,
+                fill_silence=self.fill_silence,
             )
             self._loaded_speech_settings = requested
             self._set_status("idle")
@@ -601,10 +647,16 @@ class App:
         for column in sorted(self.excel.headers, key=self.excel.headers.get):
             name = (self.aliases.get(column) or [_default_alias(column)])[0]
             expected = self.expected_values.get(column)
-            if expected:
+            if expected and column not in self.excel.key_columns:
                 sentences.append(f"{name}は{'、'.join(expected)}のいずれかです。")
                 continue
             latest = self._latest_value(column)
+            if latest is not None and column in self.excel.key_columns \
+                    and not isinstance(latest, (datetime.date, datetime.datetime)):
+                # With the serial letters set, a misheard first serial
+                # (DR for TR) must not become the example the rest follow.
+                latest = self._apply_id_prefix(
+                    column, "number" if isinstance(latest, (int, float)) else "text", latest, lambda _m: None)[1]
             if isinstance(latest, (datetime.date, datetime.datetime)) or (latest is None and "日付" in name):
                 sentences.append(f"本日の{name}は{today_text}。" if "日付" in name else f"{name}は{today_text}。")
             elif latest is None or column in self.excel.text_columns:
@@ -614,7 +666,8 @@ class App:
         hint = "".join(sentences)
         if names_only:
             hint += "、".join(names_only) + "。"
-        return hint or None
+        # The record-boundary command, so it's written the usual way.
+        return (hint + "次の行へ。") if hint else None
 
     def _latest_value(self, column, max_rows=300):
         """The most recent non-empty value in a column (searching up from
@@ -678,8 +731,17 @@ class App:
         self._restart_recorder()
         self._refresh_grid()
         self._log(t("opened_file", path=path))
-        if not found_config:
+        if isinstance(found_config, tuple):
+            # Saved for this workbook too, so it keeps them from now on.
+            save_config(path, self.aliases, self.hotkey, key_columns, text_columns,
+                        self.expected_values, self.expected_ranges)
+            self._log(t("config_copied", source=found_config[1]))
+        elif not found_config:
             self._log(t("no_saved_config", config_name=os.path.basename(config_path_for(path))))
+            # Without settings every column is a number column and no row
+            # is found by its ID — worth setting up before recording.
+            if messagebox.askyesno(t("setup_now_title"), t("setup_now_body")):
+                self._configure_keywords()
 
     def _configure_keywords(self):
         if not self.excel:
@@ -814,6 +876,12 @@ class App:
                 self.expected_values, self.expected_ranges,
             )
             self._log(t("keyword_config_saved"))
+            for col_name, vals in self.expected_values.items():
+                # Serial letters (「TR-」) typed on a column that isn't an ID
+                # column — most likely into the row above or below 製造番号.
+                if col_name not in self.excel.key_columns and vals and all(
+                        re.fullmatch(r"[A-Za-z]{1,4}-?", v) for v in vals):
+                    self._log(t("prefix_on_non_id_column", column=col_name, value=", ".join(vals)))
             _cleanup_mousewheel()
             win.destroy()
 
@@ -891,13 +959,19 @@ class App:
             log(t("command_phrase_ignored", phrase=phrase))
 
         steps = []
+        continuation = self._continuation_step(parts, log)
+        if continuation:
+            steps.append(continuation)
         for kind, payload in parts:
             if kind == "command":
                 steps.append(("command", payload))
             else:
-                fields = self._parse_fields(payload, log)
-                if fields:
-                    steps.append(("fields", fields))
+                for index, record in enumerate(self._parse_fields(payload, log) or []):
+                    # A further unit with no ID of its own goes on a new
+                    # row, as if 「次の行へ」 had been said before it.
+                    if index and not any(f[1] and f[3] not in (None, "") for f in record):
+                        steps.append(("command", "next_row"))
+                    steps.append(("fields", record))
 
         if not steps:
             # 「記録を開始します」 on its own is expected to hold no data.
@@ -906,16 +980,84 @@ class App:
             return None
         return steps
 
+    _LEADING_DIGITS_RE = re.compile(r"^[\s、,。]*([0-9]+(?:-[0-9]+)?)")
+
+    def _id_completion_step(self, text, log):
+        """The previous entry ended with just the letters of a serial
+        (「製造番号はTR。」) and this one starts with its number
+        (「90525です。巻線抵抗は…」): writes TR90525 to that row."""
+        open_id = getattr(self, "_open_id", None)
+        if not open_id:
+            return None
+        row, column, prefix = open_id
+        if row != self.excel.current_row:
+            return None
+        normalized = unicodedata.normalize("NFKC", text)
+        m = self._LEADING_DIGITS_RE.match(normalized)
+        if not m:
+            return None
+        hyphen = any(letters == prefix and uses for letters, uses in self._id_prefix_forms(column))
+        value = prefix + ("-" if hyphen else "") + m.group(1)
+        log(t("id_completed", column=column, value=value))
+        return ("fields", [(column, False, "text", value, m.group(0))])
+
+    _FILLER_WORDS = {"えーと", "えっと", "えーっと", "ええと", "えー", "ええ", "あの", "あのー", "うーん", "はい",
+                     "では", "じゃあ", "まず", "続いて", "次に", "それから", "そうですね", "よし"}
+
+    def _continuation_step(self, parts, log):
+        """
+        The words at the start of this entry, before any keyword, finish a
+        remark the previous entry broke off in the middle of (its text
+        ended in 、): 「備考として、…超えているため、」 then
+        「再測定が必要です。記録を終了します。」. Returns a fields step that
+        writes the joined remark, or None.
+        """
+        if not parts or parts[0][0] != "text":
+            return None
+        id_step = self._id_completion_step(parts[0][1], log)
+        if id_step:
+            return id_step
+        open_text = getattr(self, "_open_text", None)
+        if not open_text:
+            return None
+        row, column, separator = open_text
+        if row != self.excel.current_row or column not in self.excel.headers:
+            return None
+        existing = self.excel.ws.cell(row=row, column=self.excel.headers[column]).value
+        text = parts[0][1]
+        segments = split_into_segments(text, self.alias_map, with_spans=True)
+        lead = text[:segments[0][3]] if segments else text
+        lead = strip_session_markers(trim_lead_in(lead) if segments else lead, is_last=True)
+        lead = lead.strip(" 、,，。\u3000")
+        # Fillers at the start of an entry (「えーと、」) continue nothing.
+        while lead:
+            head, _sep, rest = lead.partition("、")
+            if head.strip() in self._FILLER_WORDS:
+                lead = rest.strip(" 、,，。\u3000")
+            else:
+                break
+        if not lead or lead in self._FILLER_WORDS or is_session_marker_only(lead):
+            return None
+        joined = parse_text_value(f"{existing}{separator}{lead}" if existing not in (None, "") else lead)
+        if not joined:
+            return None
+        log(t("continued_text", column=column, text=lead))
+        return ("fields", [(column, False, "text", joined, lead)])
+
     def _parse_fields(self, text, log=None):
         """
         Works out the column values spoken in `text` — one stretch of an
-        utterance with no voice command in it. Returns a fields list for
-        _apply_fields, or None if no keyword was heard.
+        utterance with no voice command in it. Returns a list of records,
+        each a fields list for _apply_fields (usually just one; several
+        when one breath covered several units — see _split_records), or
+        None if no keyword was heard.
         """
         log = log or self._log
         segments = split_into_segments(text, self.alias_map, with_spans=True)
         if not segments:
-            return None
+            return self._orphan_only_records(text, log)
+        self._segment_source = text
+        segments = self._merge_remark_keywords(segments)
 
         # Implicit date reference: naturally-spoken utterances often lead
         # with a bare date ("7月18日の判定は合格でした") without saying the
@@ -947,16 +1089,27 @@ class App:
         # more filler patterns than a fixed strip-list can cover), falling
         # back to generic cleanup otherwise; everything else is a number.
         fields = [implicit_id_field] if implicit_id_field else []
-        for column, value_text, was_fuzzy, kw_start, kw_end, is_last in segments:
+        for index, (column, value_text, was_fuzzy, kw_start, kw_end, is_last) in enumerate(segments):
             if was_fuzzy:
                 log(t("fuzzy_match_used", column=column))
+            value_text, orphans = self._split_orphan_values(
+                value_text, column, self._unit_columns(segments, index, fields))
             single_value = True  # a number, an ID, or one of a fixed set of words
             if column in self.excel.key_columns:
-                kind, val = parse_identifier(value_text)
+                kind, val = self._parse_corrected(value_text, parse_identifier,
+                                                  ok=lambda r: r[1] not in (None, ""))
+                prefix = parse_code_prefix(value_text) if kind == "text" else None
+                if prefix:
+                    # 「製造番号はTR。」 and the number cut off into the next
+                    # entry (or lost): the row gets "TR", not "はTR。", and
+                    # digits starting the next entry complete it.
+                    val = prefix
+                    log(t("id_letters_only", column=column, value=prefix))
+                kind, val = self._apply_id_prefix(column, kind, val, log)
                 fields.append((column, True, kind, val, value_text))
             elif column in self.excel.text_columns:
                 expected = self.expected_values.get(column)
-                val = match_expected_value(value_text, expected) if expected else None
+                val = self._parse_corrected(value_text, lambda v: match_expected_value(v, expected)) if expected else None
                 if val is None and expected:
                     # The keyword may be part of its own value (極性 inside
                     # 減極性) with the keyword proper misheard — then the
@@ -972,8 +1125,12 @@ class App:
                     if expected and val:
                         log(t("no_expected_match", column=column, text=val))
                 fields.append((column, False, "text", val, value_text))
+            elif self.excel.is_date_column(column) and parse_date(value_text) is not None:
+                # 「本日の日付は2026年10月19日です」 in a date column that
+                # isn't an ID column: the date, not the number 2026.
+                fields.append((column, False, "date", self._parse_corrected(value_text, parse_date), value_text))
             else:
-                val = parse_number(value_text)
+                val = self._parse_corrected(value_text, parse_number)
                 if val is not None:
                     self._check_range(column, val, log)
                 fields.append((column, False, "number", val, value_text))
@@ -982,8 +1139,272 @@ class App:
                 leftover = unassigned_tail(value_text)
                 if leftover:
                     log(t("unassigned_text", column=column, text=leftover))
+            for orphan_column, orphan_value, sentence in orphans:
+                log(t("orphan_expected_value", text=sentence, column=orphan_column, value=orphan_value))
+                fields.append((orphan_column, False, "text", orphan_value, sentence))
 
-        return fields
+        return self._split_records(fields)
+
+    def _orphan_only_records(self, text, log):
+        """Text with no keyword at all whose sentence is one of a column's
+        expected values (「合格です。」 on its own, its 「判定は」 lost) —
+        that column, if it's still empty in the row we're on. Otherwise
+        None (nothing recognized)."""
+        filled = set()
+        excel = self.excel
+        for col, col_idx in excel.headers.items():
+            try:
+                if excel.ws.cell(row=excel.current_row, column=col_idx).value not in (None, ""):
+                    filled.add(col)
+            except Exception:
+                pass
+        rest, orphans = self._split_orphan_values("。" + text, None, filled)
+        if not orphans:
+            return None
+        fields = []
+        for column, value, sentence in orphans:
+            log(t("orphan_expected_value", text=sentence, column=column, value=value))
+            fields.append((column, False, "text", value, sentence))
+        rest = rest.strip("。、 \u3000")
+        if rest and not is_session_marker_only(rest):
+            log(t("no_keyword_heard", text=rest))
+        return [fields]
+
+    def _unit_columns(self, segments, index, fields):
+        """Columns given a value for the same unit as segments[index]: those
+        already in this unit's fields, and those spoken after it up to
+        where the next unit starts (an ID column, or the same column again)."""
+        columns = set()
+        for field in reversed(fields):
+            if field[1]:
+                break
+            columns.add(field[0])
+        for column, *_rest in segments[index + 1:]:
+            if column in self.excel.key_columns or column == segments[index][0]:
+                break
+            columns.add(column)
+        return columns
+
+    _COPULA_RE = re.compile(r"(です|でした|とします|とする|となります|になります|である|だ)?[。、,，.\s]*$")
+
+    def _split_orphan_values(self, value_text, column, spoken_columns):
+        """
+        A later sentence of a value that is nothing but one of another
+        column's expected values belongs to that column — its keyword was
+        lost (「耐電圧試験は22kV。1分間で異常ありません。合格です」:
+        Whisper dropped 「判定は」, and 合格 is 判定's). Only exact matches,
+        only for columns not otherwise spoken here, and only a value that
+        belongs to exactly one column. Returns the value text without
+        those sentences, and [(column, value, sentence)].
+        """
+        if "。" not in value_text or not self.expected_values:
+            return value_text, []
+        sentences = value_text.split("。")
+        keep, orphans = [sentences[0]], []
+        for sentence in sentences[1:]:
+            core = self._COPULA_RE.sub("", sentence.strip())
+            owners = [(c, v) for c, values in self.expected_values.items()
+                      if c != column and c not in spoken_columns and c not in self.excel.key_columns
+                      for v in values or [] if core and v == core]
+            if len(owners) == 1 and owners[0][0] not in {o[0] for o in orphans}:
+                orphans.append((owners[0][0], owners[0][1], sentence.strip()))
+            else:
+                keep.append(sentence)
+        if not orphans:
+            return value_text, []
+        return "。".join(keep), orphans
+
+    # Said when correcting oneself mid-sentence: 「TR-90525、いや、TR-90526」
+    # 「0.45、じゃなくて0.46」.
+    _CORRECTION_RE = re.compile(r"(?:いや|いえ|じゃなくて|ではなく|訂正|失礼|間違えました|間違い|ごめん)")
+
+    def _parse_corrected(self, value_text, parse, ok=lambda result: result is not None):
+        """Parses a value, taking a self-correction into account: if a
+        correction word is followed by something that parses, that is the
+        value; otherwise the whole text is parsed as usual."""
+        markers = list(self._CORRECTION_RE.finditer(value_text))
+        if markers:
+            corrected = parse(value_text[markers[-1].end():])
+            if ok(corrected):
+                return corrected
+        return parse(value_text)
+
+    def _split_records(self, fields):
+        """
+        One long entry can cover several units (a session read without
+        long pauses: 「…製造番号はTR-90525です…判定は合格です。…製造番号は
+        TR-90526…」). An ID column coming up again with a different value,
+        after values have been given for the previous one, starts a new
+        record; otherwise the second unit's values would overwrite the
+        first's in the same row. An ID repeated before any value is a
+        correction (「製造番号はTR-1、いや、TR-2」) and simply replaces it.
+        """
+        records, current = [], []
+        for field in fields:
+            column, is_key, _kind, value, _raw = field
+            if not is_key and self._starts_new_unit(current, column):
+                records.append(current)
+                current = []
+            if is_key:
+                previous = [f for f in current if f[1] and f[0] == column]
+                has_values = any(not f[1] and f[3] not in (None, "") for f in current)
+                if previous and previous[-1][3] != value:
+                    if has_values:
+                        records.append(current)
+                        current = []
+                    else:
+                        current = [f for f in current if not (f[1] and f[0] == column)]
+                elif (not previous and has_values and not records and self._row_has_other_id(column, value)
+                      and self._all_right_of(current, column)):
+                    # 「備考、特になし。続いて、製造番号TR-90526の…」: the
+                    # values before the new ID finish the unit whose row
+                    # we're on (a recording cut into pieces at pauses puts
+                    # the end of one unit and the start of the next together).
+                    records.append(current)
+                    current = []
+            current.append(field)
+        if current:
+            records.append(current)
+        return records
+
+    def _all_right_of(self, fields, column):
+        """Whether every value in `fields` is for a column to the right of
+        `column` in the sheet. Said before a new serial, those (備考, 判定)
+        end the previous unit; ones to its left (日付) start the new one."""
+        id_index = self.excel.headers.get(column, 0)
+        return all(self.excel.headers.get(f[0], 0) > id_index for f in fields if not f[1])
+
+    def _id_prefix_forms(self, column):
+        """The serial letters configured for an ID column as its expected
+        values ("TR" or "TR-" or an example like "TR-90525"): [(letters,
+        uses_hyphen)], or [] if none are set."""
+        if column not in self.excel.key_columns:
+            return []
+        forms = []
+        for value in self.expected_values.get(column) or []:
+            letters = id_prefix(value)
+            if letters and letters not in [f[0] for f in forms]:
+                forms.append((letters, "-" in str(value)))
+        return forms
+
+    def _apply_id_prefix(self, column, kind, val, log):
+        """
+        Puts the configured serial letters on an ID heard with other or no
+        letters: DR90525 -> TR90525 (one letter off, as D/T, B/P are often
+        misheard), 90525 -> TR90525 (only when one set of letters is
+        configured). Anything else — or no letters configured — is left
+        as heard.
+        """
+        forms = self._id_prefix_forms(column)
+        if not forms or kind == "date" or val in (None, ""):
+            return kind, val
+        if kind == "number":
+            if not (isinstance(val, (int, float)) and float(val).is_integer()) or len(forms) != 1:
+                return kind, val
+            heard, rest = "", str(int(val))
+        else:
+            flat = canonical_id(val)
+            heard = id_prefix(val)
+            rest = flat[len(heard):]
+        if heard in [f[0] for f in forms]:
+            return kind, val
+        if heard:
+            close = [f for f in forms if len(f[0]) == len(heard)
+                     and sum(a != b for a, b in zip(f[0], heard)) <= 1]
+        else:
+            close = forms if len(forms) == 1 else []
+        if len(close) != 1:
+            return kind, val
+        letters, hyphen = close[0]
+        value = letters + ("-" if hyphen and rest else "") + rest
+        log(t("id_prefix_corrected", column=column, heard=self._format_id(val), value=value))
+        return "text", value
+
+    def _row_has_other_id(self, column, value):
+        """Whether the row we're on already has a different ID in `column`."""
+        if value in (None, "") or not self.excel or column not in self.excel.headers:
+            return False
+        try:
+            current = self.excel.ws.cell(row=self.excel.current_row, column=self.excel.headers[column]).value
+        except Exception:
+            return False
+        if current in (None, ""):
+            return False
+        if isinstance(value, (datetime.date, datetime.datetime)) or isinstance(current, (datetime.date, datetime.datetime)):
+            as_date = lambda v: v.date() if isinstance(v, datetime.datetime) else v
+            return as_date(current) != as_date(value)
+        as_id = lambda v: canonical_id(int(v) if isinstance(v, float) and v.is_integer() else v)
+        return as_id(current) != as_id(value)
+
+    # How many other columns must have been filled since a column's last
+    # value before that column coming up again means the next unit began.
+    NEW_UNIT_AFTER_COLUMNS = 3
+
+    def _starts_new_unit(self, current, column):
+        """
+        The same record-splitting for sheets without ID columns: a column
+        that comes up again after at least NEW_UNIT_AFTER_COLUMNS other
+        columns have been filled is the start of the next unit's values
+        (「…判定は合格です。…巻線抵抗は0.448…」). A column repeated right
+        away is a correction and stays in the same record.
+        """
+        earlier = [i for i, f in enumerate(current) if f[0] == column and f[3] not in (None, "")]
+        if not earlier:
+            return False
+        since = {f[0] for f in current[earlier[-1] + 1:] if f[3] not in (None, "")}
+        return len(since) >= self.NEW_UNIT_AFTER_COLUMNS
+
+    _FIELD_START_RE = re.compile(r"^[\s、,，]*(は|も|:|：|=|＝)")
+
+    def _merge_remark_keywords(self, segments):
+        """
+        A free-text remark often mentions measurements by name (「備考として、
+        励磁電流と温度上昇が基準値を超えているため、再測定が必要です」); those
+        names are part of the remark, not new fields. Within the remark's
+        sentence, a later keyword only starts a new field if what follows
+        it looks like a value for it (「…判定は合格」「温度上昇が58度」).
+        """
+        merged = []
+        i = 0
+        while i < len(segments):
+            column, value, fuzzy, kw_start, kw_end, is_last = segments[i]
+            if self._is_free_text(column):
+                while i + 1 < len(segments) and "。" not in value:
+                    n_column, n_value, _f, n_start, n_end, n_last = segments[i + 1]
+                    if self._looks_like_field(n_column, n_value):
+                        break
+                    keyword_text = self._spoken_keyword(segments[i + 1])
+                    value = value + keyword_text + n_value
+                    is_last = n_last
+                    i += 1
+                if is_last:
+                    value = strip_session_markers(value, is_last=True)
+            merged.append((column, value, fuzzy, kw_start, kw_end, is_last))
+            i += 1
+        return merged
+
+    def _spoken_keyword(self, segment):
+        """The keyword of a segment as it appeared in the text."""
+        return self._segment_source[segment[3]:segment[4]] if self._segment_source else ""
+
+    def _is_free_text(self, column):
+        return (column in self.excel.text_columns and column not in self.excel.key_columns
+                and not self.expected_values.get(column))
+
+    def _looks_like_field(self, column, value_text):
+        """Whether the text after a keyword reads like a value for that
+        column, rather than the keyword just being mentioned."""
+        stripped = value_text.lstrip(" 、,，\u3000")
+        if self._FIELD_START_RE.match(stripped):
+            return True
+        head = stripped[:10]
+        if column in self.excel.key_columns:
+            kind, _value = parse_identifier(head)
+            return kind in ("date", "number") or parse_code(head) is not None
+        if column in self.excel.text_columns:
+            expected = self.expected_values.get(column)
+            return bool(expected) and match_expected_value(head, expected) is not None
+        return parse_number(head) is not None
 
     def _check_range(self, column, val, log=None):
         """Logs a warning if val falls outside the configured expected
@@ -1166,6 +1587,8 @@ class App:
             return None
         self.event_queue.put(("transcript", text))
         preview, notes = self._preview_transcript(text)
+        if self._looks_like_hint_echo(text):
+            notes.insert(0, t("hint_echo"))
         self._log(t("session_heard", time=format_offset(start), text=text,
                     preview=preview or t("preview_nothing")))
         for note in notes:
@@ -1182,6 +1605,22 @@ class App:
         # "No keyword heard" is already said by the empty preview.
         notes = [n for n in notes if n != t("no_keyword_heard", text=text)]
         return self._describe_steps(steps), notes
+
+    # Wording that appears in the example-sentence hint but that nobody
+    # says when reporting a measurement.
+    _HINT_ONLY_PHRASES = ("のいずれか",)
+
+    def _looks_like_hint_echo(self, text):
+        """Whisper sometimes "hears" its hint in a very short or unclear
+        clip (the first live session produced 「損失は基準値以下のいずれかです」
+        from 1.2 seconds of audio). True if `text` contains wording that only
+        the hint uses, or is nothing but a piece of the hint."""
+        if any(phrase in text for phrase in self._HINT_ONLY_PHRASES):
+            return True
+        hint = self._style_hint() or ""
+        core = "".join(ch for ch in text if ch.isalnum())
+        flat_hint = "".join(ch for ch in hint if ch.isalnum())
+        return len(core) >= 6 and core in flat_hint
 
     def _describe_steps(self, steps):
         parts = []
@@ -1296,7 +1735,15 @@ class App:
                 skipped += 1
                 continue
 
-            steps = self._handle_transcript(text)
+            notes = []
+            steps = self._handle_transcript(text, log=notes.append)
+            notes = [n for n in notes if n != t("no_keyword_heard", text=text)]
+            # What was heard and what it will write, like a live session's
+            # log, so a wrong cell can be traced to the words behind it.
+            self._log(t("session_heard", time=format_offset(start / AUDIO_SAMPLE_RATE), text=text.strip(),
+                        preview=self._describe_steps(steps or []) or t("preview_nothing")))
+            for note in notes:
+                self._log(note)
             if not steps:
                 skipped += 1
                 continue
@@ -1358,6 +1805,25 @@ class App:
                     self.excel.set_value(col, val)
                 except Exception as e:
                     self._log(t("write_error", error=str(e)))
+
+        # An entry cut mid-sentence (a live session cuts one that runs past
+        # 30 s) can end in the middle of a remark: 「…超えているため、」.
+        # Remember it, so the start of the next entry can finish it.
+        self._open_text = None
+        self._open_id = None
+        for col, is_key, kind, val, raw in fields:
+            if is_key and kind == "text" and isinstance(val, str) and re.fullmatch(r"[A-Z]+", val) \
+                    and parse_code_prefix(raw):
+                self._open_id = (self.excel.current_row, col, val)
+        if fields:
+            col, is_key, kind, val, raw = fields[-1]
+            # Open: nothing after the keyword yet (「…備考、」 then a pause),
+            # or the sentence not finished (no 。 at the end: 「…支障を」).
+            ending = (raw or "").rstrip(" \u3000")
+            if (not is_key and kind == "text" and self._is_free_text(col)
+                    and (val in (None, "") or not ending.endswith(("。", "！", "？", ".", "!", "?")))):
+                self._open_text = (self.excel.current_row, col,
+                                   "、" if ending.endswith(("、", ",", "，")) else "")
 
         self._refresh_grid()
 
@@ -1422,6 +1888,14 @@ class App:
             self._log(t("added_id_to_new_row", criteria=describe(criteria)))
             return True
 
+        if self._row_started_without_id():
+            # 「本日の日付は…」 said before the first 「製造番号は…」: the row
+            # already begun is this unit's, not a separate one.
+            self._voice_created_row = self.excel.current_row
+            write_ids(full)
+            self._log(t("added_id_to_started_row", criteria=describe(full)))
+            return True
+
         if not (auto_confirm_new_row or messagebox.askyesno(
             t("new_row_confirm_title"), t("new_row_confirm_body", criteria=describe(full))
         )):
@@ -1444,6 +1918,19 @@ class App:
         if isinstance(value, float) and value.is_integer():
             return str(int(value))
         return str(value)
+
+    def _row_started_without_id(self):
+        """True if the row we're on is the last one with data, has some
+        values, and has none of its ID columns filled in yet."""
+        excel = self.excel
+        row = excel.current_row
+        if not excel.key_columns or row < 2 or row != excel._last_data_row():
+            return False
+        for col in excel.key_columns:
+            col_idx = excel.headers.get(col)
+            if col_idx is None or excel.ws.cell(row=row, column=col_idx).value not in (None, ""):
+                return False
+        return True
 
     def _completes_new_row(self, criteria):
         """True if `criteria` are further IDs for the row that was just

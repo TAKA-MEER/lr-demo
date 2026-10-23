@@ -211,6 +211,24 @@ class ExcelManager:
                 found.append((r, differences))
         return found[0] if len(found) == 1 else None
 
+    # Header words that mark a column as holding dates.
+    _DATE_HEADER_WORDS = ("日付", "年月日", "日時", "検査日", "試験日", "date")
+
+    def is_date_column(self, column_name):
+        """Whether a column holds dates: its header says so (日付, Date…),
+        or a cell already in it is a date or formatted as one."""
+        if any(w in column_name.lower() for w in self._DATE_HEADER_WORDS):
+            return True
+        col_idx = self.headers.get(column_name)
+        if col_idx is None:
+            return False
+        for r in range(2, min(self.ws.max_row, 200) + 1):
+            cell = self.ws.cell(row=r, column=col_idx)
+            if isinstance(cell.value, (datetime.date, datetime.datetime)) or (
+                    cell.value is not None and cell.is_date):
+                return True
+        return False
+
     def common_id_prefix(self, column_name):
         """The letter prefix shared by every existing ID in a column
         ("TR" if they all look like TR-xxxxx), or None if there are fewer
