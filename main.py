@@ -389,8 +389,18 @@ class App:
 
         self.transcript_frame = ttk.LabelFrame(self.root, padding=10)
         self.transcript_frame.pack(fill="x", padx=14, pady=(4, 6))
-        self.transcript_text = tk.Text(self.transcript_frame, height=3, **text_kwargs)
-        self.transcript_text.pack(fill="x")
+        # Everything heard in this session or import, one entry per line,
+        # newest at the bottom (scroll up for earlier ones). Read-only, but
+        # text can still be selected and copied.
+        transcript_scroll = ttk.Scrollbar(self.transcript_frame, orient="vertical")
+        transcript_scroll.pack(side="right", fill="y")
+        self.transcript_text = tk.Text(self.transcript_frame, height=5, state="disabled",
+                                       yscrollcommand=transcript_scroll.set, **text_kwargs)
+        self.transcript_text.pack(fill="x", side="left", expand=True)
+        transcript_scroll.config(command=self.transcript_text.yview)
+        # A little space above each entry, so where one ends and the next
+        # begins is visible even when an entry wraps onto several lines.
+        self.transcript_text.tag_configure("entry", spacing1=int(6 * self.ui_scale))
 
         self.log_frame = ttk.LabelFrame(self.root, padding=10)
         self.log_frame.pack(fill="x", padx=14, pady=6)
@@ -462,6 +472,22 @@ class App:
 
     def _log(self, text):
         self.event_queue.put(("log", text))
+
+    # Oldest lines are dropped beyond this, so a long day stays responsive.
+    TRANSCRIPT_MAX_LINES = 2000
+
+    def _append_transcript(self, text):
+        """Adds one heard entry to the transcript box (main thread)."""
+        box = self.transcript_text
+        box.config(state="normal")
+        if box.get("1.0", "end-1c"):
+            box.insert("end", "\n")
+        box.insert("end", text.strip(), "entry")
+        lines = int(box.index("end-1c").split(".")[0])
+        if lines > self.TRANSCRIPT_MAX_LINES:
+            box.delete("1.0", f"{lines - self.TRANSCRIPT_MAX_LINES + 1}.0")
+        box.see("end")
+        box.config(state="disabled")
 
     # ---------------- model loading ----------------
 
@@ -1491,6 +1517,7 @@ class App:
         self.session = session
         self._session_entries = entries
         self._session_records = []
+        self.event_queue.put(("transcript_clear", None))
         self._session_transcript = None
         self._session_wav = session.wav_path
         if session.wav_path:
@@ -1703,6 +1730,7 @@ class App:
         threading.Thread(target=self._import_worker, args=(path,), daemon=True).start()
 
     def _import_worker(self, path):
+        self.event_queue.put(("transcript_clear", None))
         self._set_status("importing_loading")
         self._log(t("import_started", path=os.path.basename(path)))
 
@@ -2132,8 +2160,11 @@ class App:
                     self.log_text.see("end")
                     self.log_text.config(state="disabled")
                 elif kind == "transcript":
+                    self._append_transcript(payload)
+                elif kind == "transcript_clear":
+                    self.transcript_text.config(state="normal")
                     self.transcript_text.delete("1.0", "end")
-                    self.transcript_text.insert("1.0", payload)
+                    self.transcript_text.config(state="disabled")
                 elif kind == "apply_fields":
                     self._apply_fields(payload)
                 elif kind == "batch_step":
