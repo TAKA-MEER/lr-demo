@@ -8,6 +8,10 @@ column in your Excel file. Speech recognition runs entirely on your machine
 (via [faster-whisper](https://github.com/SYSTRAN/faster-whisper)) — no cloud
 calls, works with no internet after the one-time model download.
 
+**New to the app?** Follow [Setup](#setup-windows) step by step — it
+covers installing Python, the app, the speech model and the microphone,
+and ends with a practice run on a sample sheet.
+
 ## How it works
 
 1. Hold the hotkey (default: backtick `` ` ``) and speak, e.g.:
@@ -337,30 +341,164 @@ take real time for a long session, not be instant.
 
 ## Setup (Windows)
 
-1. **Install Python 3.10+** from python.org if you don't have it (check
-   "Add to PATH" during install).
+### What you need
 
-2. **Open PowerShell in this folder** and install dependencies:
-   ```
-   pip install -r requirements.txt
-   ```
-   `sounddevice` needs no extra drivers on Windows (PortAudio ships with the
-   wheel). `keyboard` needs to run **as Administrator** to catch global
-   hotkeys reliably — if hotkeys don't register, right-click PowerShell →
-   "Run as Administrator" and re-run the app from there.
+- **Windows 10 or 11** (64-bit).
+- **Python 3.10, 3.11 or 3.12** — 3.12 recommended. *Not* 3.13 or newer:
+  some of the pinned packages (numpy 1.26, scipy 1.13) have no build for
+  it and the install fails.
+- **About 6 GB of free disk space**: ~1 GB for the packages, 1.5–3 GB per
+  speech model, and 1.3 GB more for the optional GPU libraries.
+- **A microphone.** A headset or an external USB microphone is strongly
+  recommended: in the field tests a laptop's built-in microphone lost
+  whole sentences, while an external one got 97–98% of the characters
+  right.
+- **Internet once**, to install the packages and download the speech
+  model. After that the app works fully offline.
+- *Optional:* an **NVIDIA graphics card** (GeForce/RTX/Quadro) with a
+  current driver — `large-v3`, the most accurate model, is several times
+  faster on one (see "Making recognition faster").
 
-3. **First run downloads the speech model** (~1.5GB for the default
-   `medium` multilingual model) from Hugging Face and caches it under
-   `%USERPROFILE%\.cache\huggingface`. After that first download, it's
-   fully offline. (Note: this app uses a multilingual model, not the
-   `.en`-only ones, since it needs to understand Japanese.) Switching
-   model size later in "Speech Settings..." downloads that size the
-   first time it's selected.
+### 1. Get the app
 
-4. **Run it:**
-   ```
-   python main.py
-   ```
+Either clone it with git:
+
+```
+git clone https://github.com/TAKA-MEER/lr-demo.git
+```
+
+or download it from the GitHub page (**Code → Download ZIP**) and
+extract it. Put it somewhere you can write to (e.g. `Documents`, not
+`Program Files`). The folder that contains `main.py` is "the app folder"
+below.
+
+### 2. Install Python
+
+Download Python 3.12 from <https://www.python.org/downloads/windows/>
+and run the installer. On its first screen tick **"Add python.exe to
+PATH"**, then click "Install Now" (it includes Tk, which the window
+needs). To check, open a new PowerShell window and run:
+
+```
+python --version
+```
+
+It should print `Python 3.12.x`. (If it says the command isn't found,
+the PATH box wasn't ticked — `py -3.12 --version` usually still works;
+use `py -3.12` in place of `python` in the next step.)
+
+### 3. Install the app's packages
+
+Open PowerShell **in the app folder** (in Explorer: open the folder,
+then type `powershell` in the address bar and press Enter) and run these
+three commands one at a time:
+
+```
+python -m venv venv
+venv\Scripts\python -m pip install --upgrade pip
+venv\Scripts\pip install -r requirements.txt
+```
+
+The first creates a private Python environment for the app in a `venv`
+folder (so it can't clash with anything else on the PC); the last one
+downloads the packages and takes a few minutes. There's no need to
+"activate" the environment — every command in this README calls
+`venv\Scripts\python` directly, which also avoids PowerShell's "running
+scripts is disabled on this system" error.
+
+`sounddevice` needs no extra audio drivers (PortAudio comes with it), and
+importing recordings needs no ffmpeg (a decoder comes with the speech
+engine).
+
+### 4. Optional: use an NVIDIA graphics card
+
+With the app closed, run this once in the app folder (about 1.3 GB):
+
+```
+venv\Scripts\pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
+```
+
+The card's driver must support CUDA 12 (any driver from 2023 or later —
+update it from nvidia.com if unsure). Then tick **"Use the NVIDIA
+graphics card (GPU)"** in Speech Settings. The app checks the card,
+driver and libraries before using it and says in the log what's missing
+if anything is.
+
+### 5. Start the app
+
+Double-click **`start.bat`** in the app folder, or run:
+
+```
+venv\Scripts\python main.py
+```
+
+The push-to-talk hotkey is caught system-wide only when the app runs
+**as Administrator** — right-click `start.bat` → "Run as administrator".
+Without that, the hotkey may only work while the app's window is in
+front. (Hands-free sessions and importing recordings don't use the
+hotkey at all.)
+
+### 6. First start: the speech model
+
+The first start downloads the speech model from Hugging Face — the
+status line reads "Loading speech model (first run may download it)..."
+until it's ready. The default, `medium`, is about 1.5 GB. It's cached in
+`%USERPROFILE%\.cache\huggingface`, and the app is offline from then on.
+
+Pick the model in **"Speech Settings..."** (each size is downloaded the
+first time it's chosen):
+
+| your PC | model |
+|---|---|
+| NVIDIA graphics card (step 4 done) | `large-v3` — the most accurate; all field-test results here used it |
+| no NVIDIA card, a recent fast CPU | `large-v3-turbo` — close to `large-v3`, several times faster |
+| no NVIDIA card, older or slower PC | `medium` (default) |
+
+A PC with no internet can use a model downloaded elsewhere: copy the
+`%USERPROFILE%\.cache\huggingface` folder from a PC where the app has
+already downloaded it. If a download fails, the app keeps the model it
+had and the log says why.
+
+### 7. Set up the microphone
+
+- **Allow microphone access**: Windows Settings → Privacy & security
+  (Windows 10: Privacy) → Microphone → turn on "Let desktop apps access
+  your microphone".
+- The app records from **Windows' default recording device** —
+  choose your microphone under Settings → System → Sound → Input.
+- In that microphone's properties (same page), set the **input volume to
+  about 80%** and turn **off** "Audio enhancements" / "Voice clarity" / noise suppression
+  (also in Realtek, NVIDIA Broadcast and similar tools, if installed).
+  They're made for calls: they mute the gaps between words, and Whisper
+  then misses words or whole sentences.
+- Speak 15–30 cm from the microphone and pause briefly (about a second)
+  after each 「次の行へ」. Reading a little slowly helps: the best result
+  so far (98%) came from a slow, clear reading.
+
+### 8. Try it with the sample sheet
+
+The `samples` folder has a ready-made transformer inspection sheet:
+
+- `sample_transformer_inspection.xlsx` and its settings file
+  `sample_transformer_inspection.xlsx.voice_config.json` — 製造番号 is
+  the ID column (serial letters `TR-`), 極性/判定/備考 are text columns
+  with their valid values, everything else is a number column.
+- `practice_script.txt` — three units' worth of an inspection report to
+  read aloud, and `practice_script_expected.txt` — what the sheet should
+  contain afterwards.
+
+Copy **both** sample files (the `.xlsx` and its `.voice_config.json`,
+keeping their names) into a folder of your own, open the copy with
+**"Open Excel File..."**, click **"● Start session"**, read the script,
+click **"■ Stop session"**, then **"Apply ticked entries"** in the review window, and
+compare the sheet with `practice_script_expected.txt`.
+
+### Updating to a newer version
+
+In the app folder, get the new files (`git pull`, or download the ZIP
+again and copy it over the old folder — your `venv`, settings and sheets
+are kept), then run `venv\Scripts\pip install -r requirements.txt`
+again in case the packages changed.
 
 ## Using it
 
@@ -374,7 +512,11 @@ take real time for a long session, not be instant.
    between words, keep keywords short and distinct so they don't
    accidentally match inside an unrelated word. Check the **"ID column"**
    box for any column (serial number, date, etc.) that should be used to
-   find/create a row rather than just filling in the current row. If you
+   find/create a row rather than just filling in the current row, the
+   **"Text column"** box for columns that hold words rather than numbers,
+   and fill in **"Expected values"** where a column has a fixed set of
+   values (see "Filling in words, not just numbers"). A workbook with no
+   settings yet asks to do this when it's opened. If you
    have a lot of columns, the list scrolls — the "Save" button stays in a
    fixed footer at the bottom of the window regardless of how far you've
    scrolled.
@@ -388,10 +530,12 @@ take real time for a long session, not be instant.
    "Importing a full recording" above for details.
 
 A settings file `yourfile.xlsx.voice_config.json` is created next to your
-spreadsheet, storing your keyword aliases, ID columns, and hotkey so you
-don't have to redo it next time you open the same file. A separate
-`app_settings.json` (next to `main.py`) remembers your GUI language choice
-across different spreadsheets.
+spreadsheet, storing your keywords, ID/text columns, expected values and
+hotkey, so you don't have to redo them next time you open the same file
+— **keep it next to the `.xlsx` when copying or moving the sheet**.
+Another workbook with exactly the same columns starts with the settings
+last saved for them. `app_settings.json` (next to `main.py`) remembers
+the GUI language, speech settings and window size.
 
 ## Tuning accuracy
 
@@ -515,6 +659,26 @@ what each of these does on your own PC and recordings.
   reduces steady background noise, but it can't fully recover speech
   that's badly buried under it at the microphone itself.
 
+## Troubleshooting
+
+| what you see | what to do |
+|---|---|
+| `python` is "not recognized" | Python wasn't added to PATH. Use `py -3.12` instead of `python`, or reinstall Python with "Add python.exe to PATH" ticked. |
+| `pip install` fails building numpy or scipy | Python is too new (3.13+). Install Python 3.12, delete the `venv` folder and repeat step 3. |
+| "running scripts is disabled on this system" | You tried to activate the environment. Not needed: run `venv\Scripts\python main.py` (or `start.bat`). |
+| `start.bat` says the app is not installed | Step 3 wasn't run in this folder (there's no `venv` folder next to `main.py`). |
+| The hotkey does nothing | Start the app as Administrator (right-click `start.bat`). Or use "● Start session", which needs no hotkey. |
+| "The Hub could not be reached" / the model doesn't download | No internet (or a proxy blocks huggingface.co) on first use of that model. Connect and choose the model again, or copy `%USERPROFILE%\.cache\huggingface` from a PC that has it. The app keeps working with the model it already had. |
+| The GPU option is ticked but the log says the CPU is used | The log names what's missing: run the command in step 4, or update the NVIDIA driver. |
+| Recognition is very slow | See "Making recognition faster": the GPU, or `large-v3-turbo` / `medium` on a PC without one. The log shows how long each clip took. |
+| Whole sentences go missing in a session | Microphone settings (step 7): turn off noise suppression / audio enhancements, use an external microphone. As a last resort, `"fill_silence": true` in `app_settings.json` (experimental) helps with microphones that mute every gap. |
+| Every value lands in the current row, rows aren't found by serial, words don't appear in text columns | The sheet has no keyword settings. Open "Configure Keywords...": tick **ID column** for the serial number, **Text column** for word columns, and fill in **Expected values** (see "Filling in words"). |
+| Wrong serial letters (DR instead of TR) | Put the serial letters (`TR` or `TR-`) in the serial column's **Expected values**. |
+| The window lags when dragged | Make it smaller (see "Known limitations"). |
+
+The log (middle of the window) says what was heard, what was written
+and why something wasn't — it's the first place to look.
+
 ## Known limitations
 
 - This is a **desktop app** (Tkinter), not a web app — it needs a
@@ -591,7 +755,7 @@ what each of these does on your own PC and recordings.
 After changing any of the parsing code, run:
 
 ```
-python tests/field_test.py
+venv\Scripts\python tests\field_test.py
 ```
 
 It replays a real field test — one inspection record spoken at a noisy
@@ -608,6 +772,10 @@ splitter or the GUI — those still need a real recording.
 
 ## Files
 
+- `start.bat` — double-click to start the app (after Setup)
+- `requirements.txt` — the Python packages Setup installs
+- `samples/` — a ready-made transformer inspection sheet with its
+  settings, and a practice script with the expected result
 - `tests/field_test.py` — regression check built from real field-test
   transcripts (see "Checking that nothing broke")
 - `main.py` — GUI app, entry point
@@ -659,6 +827,10 @@ Excelファイルの該当する列に入力されます。音声認識は
 [faster-whisper](https://github.com/SYSTRAN/faster-whisper) を使って
 すべてお使いのパソコン上で動作します。クラウドとの通信は一切なく、モデルを
 一度ダウンロードすれば、インターネットがなくても使えます。
+
+**初めて使う方へ:** [セットアップ](#セットアップwindows) を順番に進めてください。
+Python・アプリ・音声モデル・マイクの準備から、サンプルのシートでの練習まで
+説明しています。
 
 ## 仕組み
 
@@ -950,31 +1122,164 @@ DR90525 と聞き取られた場合、それ以降もすべて DR と聞き取�
 
 ## セットアップ（Windows）
 
-1. Python がなければ **Python 3.10以上をインストール** します（python.org
-   から。インストール時に「Add to PATH」にチェックを入れてください）。
+### 必要なもの
 
-2. **このフォルダで PowerShell を開き**、依存パッケージをインストールします：
-   ```
-   pip install -r requirements.txt
-   ```
-   `sounddevice` は Windows で追加のドライバーを必要としません（PortAudio が
-   wheel に同梱されています）。`keyboard` はグローバルホットキーを確実に取得する
-   ために **管理者として** 実行する必要があります — ホットキーが反応しない
-   場合は、PowerShell を右クリック →「管理者として実行」して、そこからアプリを
-   起動し直してください。
+- **Windows 10 または 11**（64ビット）。
+- **Python 3.10、3.11、3.12 のいずれか** — 3.12 を推奨します。3.13 以降は
+  *使えません*：固定バージョンのパッケージの一部（numpy 1.26、scipy 1.13）に
+  3.13 用のビルドがなく、インストールに失敗します。
+- **約6GBの空き容量**：パッケージに約1GB、音声モデル1つにつき1.5〜3GB、
+  GPU用ライブラリ（任意）にさらに1.3GB。
+- **マイク。** ヘッドセットか外付けのUSBマイクを強く推奨します。現場テストでは、
+  ノートPC内蔵マイクでは文がまるごと抜け落ちましたが、外付けマイクでは
+  文字の97〜98%が正しく認識されました。
+- **インターネット接続（最初の1回だけ）**：パッケージのインストールと音声モデルの
+  ダウンロードに使います。その後は完全にオフラインで動作します。
+- *任意:* **NVIDIA のグラフィックカード**（GeForce/RTX/Quadro）と最新のドライバー
+  — 最も精度の高い `large-v3` が数倍速く動きます（「認識を速くする」を参照）。
 
-3. **初回起動時に音声モデルがダウンロードされます**（初期設定の `medium`
-   多言語モデルで約1.5GB）。Hugging Face からダウンロードされ、
-   `%USERPROFILE%\.cache\huggingface` にキャッシュされます。この初回
-   ダウンロード後は、完全にオフラインで動作します。（注：このアプリは日本語を
-   理解する必要があるため、`.en` 専用ではなく多言語モデルを使います。）後から
-   「音声認識設定...」でモデルサイズを変更すると、そのサイズは初めて選んだときに
-   ダウンロードされます。
+### 1. アプリを入手する
 
-4. **起動：**
-   ```
-   python main.py
-   ```
+git でクローンするか：
+
+```
+git clone https://github.com/TAKA-MEER/lr-demo.git
+```
+
+GitHub のページから **Code → Download ZIP** でダウンロードして展開します。
+書き込みできる場所（`Program Files` ではなく `ドキュメント` など）に置いて
+ください。以下では、`main.py` が入っているフォルダを「アプリのフォルダ」と
+呼びます。
+
+### 2. Python をインストールする
+
+<https://www.python.org/downloads/windows/> から Python 3.12 をダウンロードして
+インストーラーを実行します。最初の画面で **「Add python.exe to PATH」** に
+チェックを入れてから「Install Now」をクリックします（ウィンドウ表示に必要な Tk
+も一緒にインストールされます）。確認するには、新しく PowerShell を開いて次を
+実行します：
+
+```
+python --version
+```
+
+`Python 3.12.x` と表示されれば OK です。（コマンドが見つからないと表示された
+場合は PATH のチェックが漏れています。たいてい `py -3.12 --version` は使える
+ので、次の手順の `python` を `py -3.12` に置き換えてください。）
+
+### 3. アプリのパッケージをインストールする
+
+**アプリのフォルダで** PowerShell を開き（エクスプローラーでフォルダを開き、
+アドレスバーに `powershell` と入力して Enter）、次の3つのコマンドを1つずつ
+実行します：
+
+```
+python -m venv venv
+venv\Scripts\python -m pip install --upgrade pip
+venv\Scripts\pip install -r requirements.txt
+```
+
+1つ目で、アプリ専用の Python 環境を `venv` フォルダに作ります（PC の他の
+ソフトとぶつからないようにするため）。3つ目でパッケージをダウンロードします
+（数分かかります）。環境を「有効化（activate）」する必要はありません — この
+README のコマンドはすべて `venv\Scripts\python` を直接呼び出すので、
+PowerShell の「このシステムではスクリプトの実行が無効になっている」エラーも
+起きません。
+
+`sounddevice` に追加のオーディオドライバーは不要で（PortAudio が同梱されて
+います）、録音の読み込みに ffmpeg も不要です（音声認識エンジンにデコーダーが
+同梱されています）。
+
+### 4. 任意: NVIDIA のグラフィックカードを使う
+
+アプリを閉じた状態で、アプリのフォルダで次を1回だけ実行します（約1.3GB）：
+
+```
+venv\Scripts\pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
+```
+
+カードのドライバーが CUDA 12 に対応している必要があります（2023年以降の
+ドライバーなら対応しています。不明な場合は nvidia.com から更新してください）。
+その後、「音声認識設定...」で **「NVIDIA グラフィックカード（GPU）があれば
+使用する」** にチェックを入れます。アプリは使用前にカード・ドライバー・
+ライブラリを確認し、足りないものがあればログに表示します。
+
+### 5. アプリを起動する
+
+アプリのフォルダの **`start.bat`** をダブルクリックするか、次を実行します：
+
+```
+venv\Scripts\python main.py
+```
+
+プッシュ・トゥ・トークのホットキーをどの画面からでも受け付けるには、アプリを
+**管理者として** 実行する必要があります — `start.bat` を右クリック →
+「管理者として実行」。そうしないと、アプリのウィンドウが前面にあるときしか
+ホットキーが効かないことがあります。（ハンズフリーのセッションと録音の
+読み込みはホットキーを使いません。）
+
+### 6. 初回起動: 音声モデル
+
+初回起動時に Hugging Face から音声モデルがダウンロードされます — 準備が
+できるまで、状態表示は「音声認識モデルを読み込み中（初回はダウンロードが
+発生します）...」のようになります。初期設定の `medium` は約1.5GBです。
+モデルは `%USERPROFILE%\.cache\huggingface` に保存され、以後はオフラインで
+動作します。
+
+モデルは **「音声認識設定...」** で選びます（各サイズは初めて選んだときに
+ダウンロードされます）：
+
+| PC | モデル |
+|---|---|
+| NVIDIA のグラフィックカードあり（手順4済み） | `large-v3` — 最も高精度。ここに載せた現場テストの結果はすべてこれ |
+| NVIDIA なし、比較的新しく高速な CPU | `large-v3-turbo` — `large-v3` に近い精度で数倍速い |
+| NVIDIA なし、古い・遅い PC | `medium`（初期設定） |
+
+インターネットのない PC では、他の PC でダウンロードしたモデルを使えます：
+アプリがモデルをダウンロード済みの PC から `%USERPROFILE%\.cache\huggingface`
+フォルダをコピーしてください。ダウンロードに失敗した場合、アプリはそれまでの
+モデルを使い続け、理由をログに表示します。
+
+### 7. マイクを設定する
+
+- **マイクへのアクセスを許可する**：Windows の設定 → プライバシーとセキュリティ
+  （Windows 10 では「プライバシー」）→ マイク →「デスクトップ アプリがマイクに
+  アクセスできるようにする」をオン。
+- アプリは **Windows の既定の録音デバイス** から録音します — 設定 → システム →
+  サウンド →「入力」で使うマイクを選んでください。
+- そのマイクのプロパティ（同じ画面）で、**入力音量を80%前後** にし、
+  「オーディオの機能強化」「音声の明瞭化（Voice clarity）」・ノイズ抑制を
+  **オフ** にします（Realtek、NVIDIA Broadcast などのツールが入っている場合は
+  そちらも）。これらは通話向けの機能で、言葉と言葉の間を無音にしてしまうため、
+  Whisper が単語や文をまるごと聞き逃します。
+- マイクから15〜30cm の距離で話し、「次の行へ」のあとは少し（1秒ほど）間を
+  置いてください。少しゆっくり読むのも効果があります：これまでで最も良い結果
+  （98%）は、ゆっくりはっきり読んだときのものです。
+
+### 8. サンプルのシートで試す
+
+`samples` フォルダに、変圧器検査用のシートが用意されています：
+
+- `sample_transformer_inspection.xlsx` とその設定ファイル
+  `sample_transformer_inspection.xlsx.voice_config.json` — 製造番号がID列
+  （英字は `TR-`）、極性・判定・備考が有効な値を設定した文字列の列、
+  それ以外は数値の列です。
+- `practice_script.txt` — 読み上げ用の3台分の検査報告、
+  `practice_script_expected.txt` — 読み上げ後にシートに入るべき値。
+
+サンプルファイルを **2つとも**（`.xlsx` とその `.voice_config.json`。名前は
+変えずに）自分のフォルダにコピーし、**「エクセルファイルを開く...」** で
+コピーを開きます。**「● セッション開始」** を押して原稿を読み上げ、
+**「■ セッション終了」** を押したら、確認ウィンドウで **「チェックした発話を
+適用」** をクリックし、シートを `practice_script_expected.txt` と比べて
+ください。
+
+### 新しいバージョンに更新する
+
+アプリのフォルダで新しいファイルを取得し（`git pull`、または ZIP を再び
+ダウンロードして古いフォルダに上書きコピー。`venv`・設定・シートはそのまま
+残ります）、パッケージが変わった場合に備えて
+`venv\Scripts\pip install -r requirements.txt` をもう一度実行してください。
 
 ## 使い方
 
@@ -987,7 +1292,10 @@ DR90525 と聞き取られた場合、それ以降もすべて DR と聞き取�
    日本語は単語間にスペースがないため、無関係な単語の中に偶然一致しないよう、
    キーワードは短く、他と区別できるものにしてください。現在の行に入力するのでは
    なく、行の検索／作成に使うべき列（シリアル番号、日付など）には **「ID列」** の
-   チェックを入れます。列が多い場合、リストはスクロールします — 「保存」ボタンは
+   チェックを、数値ではなく言葉を入れる列には **「文字列」** のチェックを入れ、
+   決まった値しか入らない列には **「想定される値」** を入力します（「数値だけで
+   なく言葉も入力する」を参照）。設定のないブックを開くと、設定するかどうかを
+   尋ねられます。列が多い場合、リストはスクロールします — 「保存」ボタンは
    どれだけスクロールしてもウィンドウ下部の固定フッターに残ります。
 3. 必要に応じて **「ホットキー設定...」** をクリックして、プッシュ・トゥ・トークの
    キーを変更します（バッククォートを使いたくない場合は `f9` など）。
@@ -999,9 +1307,11 @@ DR90525 と聞き取られた場合、それ以降もすべて DR と聞き取�
    詳しくは上の「録音全体の読み込み」を参照してください。
 
 設定ファイル `yourfile.xlsx.voice_config.json` がスプレッドシートの隣に作成され、
-キーワードの別名・ID列・ホットキーが保存されるため、次回同じファイルを開くときに
-設定し直す必要はありません。別途 `app_settings.json`（`main.py` の隣）が、異なる
-スプレッドシートをまたいで GUI の言語選択を記憶します。
+キーワード・ID列／文字列の列・想定される値・ホットキーが保存されるため、次回同じ
+ファイルを開くときに設定し直す必要はありません — **シートをコピー・移動する
+ときは、このファイルも `.xlsx` の隣に一緒に置いてください**。列がまったく同じ
+別のブックは、その列に対して最後に保存された設定で始まります。`app_settings.json`
+（`main.py` の隣）は、GUI の言語、音声認識設定、ウィンドウの大きさを記憶します。
 
 ## 精度の調整
 
@@ -1117,6 +1427,26 @@ DR90525 と聞き取られた場合、それ以降もすべて DR と聞き取�
   定常的な背景ノイズを減らせますが、マイクの時点でひどく埋もれてしまった音声を
   完全に復元することはできません。
 
+## 困ったときは
+
+| 症状 | 対処 |
+|---|---|
+| `python` が「認識されません」と表示される | Python が PATH に追加されていません。`python` の代わりに `py -3.12` を使うか、「Add python.exe to PATH」にチェックを入れて Python を再インストールしてください。 |
+| `pip install` で numpy や scipy のビルドに失敗する | Python が新しすぎます（3.13 以降）。Python 3.12 をインストールし、`venv` フォルダを削除して手順3をやり直してください。 |
+| 「このシステムではスクリプトの実行が無効になっている」 | 環境を有効化しようとしています。その必要はありません：`venv\Scripts\python main.py`（または `start.bat`）で起動してください。 |
+| `start.bat` が「not installed yet」と表示する | このフォルダで手順3が実行されていません（`main.py` の隣に `venv` フォルダがありません）。 |
+| ホットキーが反応しない | アプリを管理者として起動してください（`start.bat` を右クリック）。または、ホットキー不要の「● セッション開始」を使ってください。 |
+| 「The Hub could not be reached」/ モデルがダウンロードされない | そのモデルの初回使用時にインターネットにつながっていない（またはプロキシが huggingface.co を遮断している）状態です。接続してからもう一度モデルを選ぶか、モデルがある PC から `%USERPROFILE%\.cache\huggingface` をコピーしてください。アプリはそれまでのモデルで動き続けます。 |
+| GPU にチェックを入れたのに、ログに CPU で実行と表示される | 足りないものがログに表示されています：手順4のコマンドを実行するか、NVIDIA のドライバーを更新してください。 |
+| 認識がとても遅い | 「認識を速くする」を参照してください：GPU を使うか、GPU のない PC では `large-v3-turbo` / `medium` を使います。ログに各発話の処理時間が表示されます。 |
+| セッションで文がまるごと抜ける | マイクの設定（手順7）：ノイズ抑制・オーディオの機能強化をオフにし、外付けマイクを使ってください。最後の手段として、`app_settings.json` に `"fill_silence": true`（試験的）を追加すると、言葉の間を毎回無音にしてしまうマイクで効果があります。 |
+| すべての値が現在の行に入る、製造番号で行が見つからない、言葉が文字列の列に入らない | シートにキーワード設定がありません。「キーワード設定...」で、製造番号に **ID列**、言葉を入れる列に **文字列** のチェックを入れ、**想定される値** を入力してください（「数値だけでなく言葉も入力する」を参照）。 |
+| 製造番号の英字が違う（TR ではなく DR） | 製造番号の列の **想定される値** に英字（`TR` または `TR-`）を入力してください。 |
+| ウィンドウを動かすと重い | ウィンドウを小さくしてください（「既知の制限事項」を参照）。 |
+
+ログ（ウィンドウ中央）には、何が聞き取られ、何が書き込まれ、何がなぜ書き込まれ
+なかったかが表示されます — まずはここを確認してください。
+
 ## 既知の制限事項
 
 - これは **デスクトップアプリ**（Tkinter）であり、Web アプリではありません —
@@ -1189,7 +1519,7 @@ DR90525 と聞き取られた場合、それ以降もすべて DR と聞き取�
 解析処理のコードを変更したら、次を実行してください。
 
 ```
-python tests/field_test.py
+venv\Scripts\python tests\field_test.py
 ```
 
 実際の現場テスト — 騒音のある現場で話した1件の検査記録を、6種類の Whisper
@@ -1205,6 +1535,9 @@ python tests/field_test.py
 
 ## ファイル構成
 
+- `start.bat` — ダブルクリックでアプリを起動（セットアップ後）
+- `requirements.txt` — セットアップでインストールする Python パッケージ
+- `samples/` — 設定済みの変圧器検査シートと、読み上げ練習用の原稿・正解表
 - `tests/field_test.py` — 実際の現場テストの書き起こしから作成した回帰チェック
   （「変更後の動作確認」を参照）
 - `main.py` — GUIアプリ、エントリーポイント

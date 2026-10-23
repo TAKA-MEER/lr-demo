@@ -14,11 +14,13 @@ __pycache__/
 app_settings.json
 column_settings.json
 *.voice_config.json
+!samples/*.voice_config.json
 *.voice_config.json.bak
 voice_sessions/
 *.xlsx
 *.xls
 !sample*.xlsx
+!samples/*.xlsx
 
 # Whisper / model caches and recordings
 *.wav
