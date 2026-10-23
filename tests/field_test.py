@@ -626,6 +626,30 @@ def test_commands_and_numbers():
           [("TR-90525", 0.452, "合格", "特になし"), ("TR-90526", 0.448, None, None)])
     s.close()
 
+    # Eighth test (live session read by a native speaker, slowly): 「備考として、」
+    # lost before unit 2's remark, and the first serial heard without its hyphen.
+    s = Session()
+    s.app.excel.key_columns = ["製造番号"]
+    s.app.expected_values["製造番号"] = ["TR-"]
+    s.app._next_row = lambda: (s.app.excel.next_row(), setattr(s.app, "_pending_ids", []))
+    s.app._undo = lambda: s.app.excel.undo_last()
+    s.say("記録を開始します。本日の日付は2026年10月19日です。製造番号はTR90525です。巻線抵抗は0.452Ω、絶縁抵抗は2000Ω、変圧比は31.43です。",
+          "極性は減極性、耐電圧試験は22kV、1分間で異常ありません。励磁電流は0.82Aです。損失は1250W、温度上昇は45℃でした。判定は合格です。備考、特になし。次の行へ。",
+          "続いて、製造番号、TR-90526の測定結果を報告します。まず、巻線抵抗は0.448、絶縁抵抗は1800メガオームでした。",
+          "変圧比は31.42で、極性は減極性であることを確認しました。耐電圧試験は22kVで問題なくクリアし、励磁電流は0.79Aです。"
+          "損失は1190W、定格負荷時の温度上昇は47℃で許容範囲内でした。",
+          "判定は合格とします。",
+          "名版の文字が一部かすれていますが、読み取りに支障はありません。次の行へ。",
+          "製造番号はTR-90527。えーと、巻線抵抗は0.521です。取り消して。",
+          "1分間で異常ありません。")
+    check("eighth field test: serial written the way 「TR-」 sets it; a keyword-less sentence after the "
+          "unit's values is its remark, but not one said in the middle of a unit",
+          [(r.get("製造番号"), r.get("判定"), r.get("備考")) for r in s.rows().values()],
+          [("TR-90525", "合格", "特になし"),
+           ("TR-90526", "合格", "名版の文字が一部かすれていますが、読み取りに支障はありません"),
+           ("TR-90527", None, None)])
+    s.close()
+
     # A copy of the workbook (same columns) starts with the settings made
     # for the original, instead of none.
     folder = tempfile.mkdtemp(prefix="field_test_copy_")

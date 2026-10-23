@@ -202,7 +202,9 @@ every value shares ("極性" on its own).
 letters instead: `TR` (or `TR-` to store TR-90525 with a hyphen; several,
 comma-separated, if more than one kind is in use). A serial heard with
 one letter off (DR90525, BR90525) or with no letters at all (90525) is
-then stored with those letters, and the log says so. It also keeps the
+then stored with those letters, and the log says so. Serials are also
+written the way the expected value is (`TR-` stores TR-90525 even when
+Whisper leaves the hyphen out). It also keeps the
 recognition hint from repeating a misheard serial: without it, a first
 unit heard as DR90525 made Whisper hear DR for every unit after it.
 
@@ -215,6 +217,12 @@ becomes "正常". This is the same behavior as before, but it's now a
 configured and nothing in your speech matches any of them, you'll see a
 log line telling you it fell back to generic cleanup, so you can tell
 whether to add a missing value to the list or fix a mishearing.
+
+If the sheet has exactly one free-text column (備考, say), a whole
+sentence heard with no keyword at all, after a unit's other values,
+is taken as that unit's remark — its 「備考として、」 was most likely lost
+— and stored there with a warning in the log. A sentence like that in
+the middle of a unit (more than one measurement still empty) is not.
 
 Number columns and text columns can both appear in the same breath, e.g.
 *「名前は田中さん 体重七十二点五 ステータスは正常です」* correctly fills
@@ -591,7 +599,7 @@ site, as transcribed by six Whisper model sizes, mistakes included —
 through the app's actual parsing and row logic against a temporary
 workbook, and checks what ends up in each cell. It also runs every
 module's built-in checks. It needs no microphone, speech model or
-window and takes a few seconds; the last line reads "92 of 92 checks
+window and takes a few seconds; the last line reads "93 of 93 checks
 passed" (the count grows as checks are added) when all is well. A
 `[FAIL]` line shows what was expected and what happened instead.
 
@@ -824,7 +832,8 @@ Excelファイルの該当する列に入力されます。音声認識は
 **製造番号などのID列** では、「想定値」に製造番号の英字を入力します：`TR`
 （ハイフン付きの TR-90525 で保存する場合は `TR-`。複数の種類がある場合はカンマ区切り）。
 英字が1文字違って聞き取られた番号（DR90525、BR90525）や、英字なしで聞き取られた番号
-（90525）は、その英字を付けて保存され、ログにその旨が表示されます。また、聞き間違えた
+（90525）は、その英字を付けて保存され、ログにその旨が表示されます。表記も想定値に
+合わせて統一されます（`TR-` なら、Whisper がハイフンを省いても TR-90525 で保存）。また、聞き間違えた
 番号が認識のヒントとして繰り返されることもなくなります（設定がないと、1台目が
 DR90525 と聞き取られた場合、それ以降もすべて DR と聞き取られていました）。
 
@@ -836,6 +845,11 @@ DR90525 と聞き取られた場合、それ以降もすべて DR と聞き取�
 設定されていて、発話がそのいずれにも一致しなかった場合は、一般的なクリーンアップ
 に切り替わったことを知らせるログが表示されるため、リストに不足している値を
 追加すべきか、聞き間違いを直すべきかを判断できます。
+
+シートの自由記述の列が1つだけ（備考など）の場合、ある台の他の値の後に、キーワードを
+まったく含まない文が聞き取られると、その台の備考とみなして保存し、ログに注意を
+表示します（「備考として、」が聞き取れなかった可能性が高いため）。台の途中（まだ
+2つ以上の測定値が空のとき）に聞き取られた文は対象外です。
 
 数値列とテキスト列は同じ発話の中に混在できます。例：
 *「名前は田中さん 体重七十二点五 ステータスは正常です」* は、一度の発話で
@@ -1183,7 +1197,7 @@ python tests/field_test.py
 行の処理に通し、一時的なワークブックの各セルに何が入るかを確認します。あわせて
 各モジュールに組み込まれたチェックも実行します。マイク、音声認識モデル、
 ウィンドウは不要で、数秒で終わります。すべて正常なら最後の行に
-「92 of 92 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
+「93 of 93 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
 値と実際に書き込まれた値が表示されます。
 
 音声認識そのもの、ノイズ除去、録音の分割、GUI は対象外です。これらは実際の

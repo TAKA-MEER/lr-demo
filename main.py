@@ -988,11 +988,14 @@ class App:
         continuation = self._continuation_step(parts, log)
         if continuation:
             steps.append(continuation)
-        for kind, payload in parts:
+        for part_index, (kind, payload) in enumerate(parts):
             if kind == "command":
                 steps.append(("command", payload))
             else:
-                for index, record in enumerate(self._parse_fields(payload, log) or []):
+                # Words already used to finish the previous entry's remark
+                # are not a remark of their own as well.
+                allow_free_text = not (continuation and part_index == 0)
+                for index, record in enumerate(self._parse_fields(payload, log, allow_free_text) or []):
                     # A further unit with no ID of its own goes on a new
                     # row, as if 「次の行へ」 had been said before it.
                     if index and not any(f[1] and f[3] not in (None, "") for f in record):
@@ -1070,7 +1073,7 @@ class App:
         log(t("continued_text", column=column, text=lead))
         return ("fields", [(column, False, "text", joined, lead)])
 
-    def _parse_fields(self, text, log=None):
+    def _parse_fields(self, text, log=None, allow_free_text=True):
         """
         Works out the column values spoken in `text` — one stretch of an
         utterance with no voice command in it. Returns a list of records,
@@ -1081,7 +1084,8 @@ class App:
         log = log or self._log
         segments = split_into_segments(text, self.alias_map, with_spans=True)
         if not segments:
-            return self._orphan_only_records(text, log)
+            return (self._orphan_only_records(text, log)
+                    or (self._free_text_without_keyword(text, log) if allow_free_text else None))
         self._segment_source = text
         segments = self._merge_remark_keywords(segments)
 
@@ -1170,6 +1174,52 @@ class App:
                 fields.append((orphan_column, False, "text", orphan_value, sentence))
 
         return self._split_records(fields)
+
+    # Shortest keyword-less sentence taken as a remark (shorter is more
+    # likely a stray word or noise than a lost 「備考として、…」).
+    FREE_TEXT_MIN_CHARS = 8
+
+    def _free_text_without_keyword(self, text, log):
+        """
+        A sentence with no keyword at all, said where the remark comes:
+        「備考として、」 was lost (「名版の文字が一部かすれていますが、
+        読み取りに支障はありません。」 — fifth test). It goes to the free-text
+        column, with a warning, only if there is exactly one such column,
+        it's still empty in the row we're on, that row belongs to a unit
+        (has its ID), and the columns before it are filled (at most one
+        missing) — i.e. the unit's measurements are done and only the
+        remark is left. Otherwise None.
+        """
+        excel = self.excel
+        free = [c for c in excel.headers if self._is_free_text(c)]
+        if len(free) != 1 or not excel.key_columns:
+            return None
+        column = free[0]
+        value = strip_session_markers(text, is_last=True).strip(" 、,，。\u3000")
+        core = "".join(ch for ch in value if ch.isalnum())
+        if len(core) < self.FREE_TEXT_MIN_CHARS or is_session_marker_only(value) \
+                or self._looks_like_hint_echo(value):
+            return None
+        row = excel.current_row
+
+        def cell(col):
+            try:
+                return excel.ws.cell(row=row, column=excel.headers[col]).value
+            except Exception:
+                return None
+
+        if cell(column) not in (None, "") or all(cell(k) in (None, "") for k in excel.key_columns):
+            return None
+        before = [c for c in excel.headers
+                  if excel.headers[c] < excel.headers[column] and c not in excel.key_columns
+                  and not excel.is_date_column(c)]
+        if sum(1 for c in before if cell(c) in (None, "")) > 1:
+            return None
+        value = parse_text_value(value)
+        if not value:
+            return None
+        log(t("free_text_without_keyword", column=column, text=value))
+        return [[(column, False, "text", value, text)]]
 
     def _orphan_only_records(self, text, log):
         """Text with no keyword at all whose sentence is one of a column's
@@ -1332,7 +1382,14 @@ class App:
             flat = canonical_id(val)
             heard = id_prefix(val)
             rest = flat[len(heard):]
-        if heard in [f[0] for f in forms]:
+        same = [f for f in forms if f[0] == heard]
+        if same:
+            # The right letters: just written the way the expected value
+            # is (TR90525 -> TR-90525 for 「TR-」, and the other way round).
+            letters, hyphen = same[0]
+            tidy = letters + ("-" if hyphen and rest else "") + rest
+            if kind == "text" and rest[:1].isdigit() and tidy != val and canonical_id(tidy) == canonical_id(val):
+                return kind, tidy
             return kind, val
         if heard:
             close = [f for f in forms if len(f[0]) == len(heard)
