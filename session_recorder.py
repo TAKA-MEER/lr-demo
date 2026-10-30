@@ -215,6 +215,8 @@ class ListeningSession:
     at the end with "stopped" or "time_limit".
 
     device: the microphone (device number; None = Windows' default).
+    on_audio: called with every block of the main microphone's sound and
+    its start time (seconds into the session), as it is recorded.
     bt_device / on_bt_audio: a second microphone — the Bluetooth earphone
     worn by our side's inspector — recorded at the same time, only to
     tell who is speaking. Its sound is passed to on_bt_audio(samples,
@@ -225,7 +227,7 @@ class ListeningSession:
     def __init__(self, on_entry, on_stopped=None, wav_path=None, max_seconds=30 * 60,
                  speech_prob=None, input_stream=None, device=None,
                  bt_device=None, on_bt_audio=None, bt_wav_path=None, bt_input_stream=None,
-                 clock=time.monotonic):
+                 clock=time.monotonic, on_audio=None):
         self.on_entry = on_entry
         self.on_stopped = on_stopped
         self.wav_path = wav_path
@@ -236,6 +238,7 @@ class ListeningSession:
         self._device = device
         self._bt_device = bt_device
         self._on_bt_audio = on_bt_audio
+        self._on_audio = on_audio   # the main microphone's sound too, with session times
         self.bt_wav_path = bt_wav_path if on_bt_audio else None
         self._bt_input_stream = bt_input_stream
         self._bt_stream = None
@@ -394,6 +397,11 @@ class ListeningSession:
                 except queue.Empty:
                     block = None
                 if block is not None:
+                    if self._on_audio is not None:
+                        try:
+                            self._on_audio(block, self._recorded / SAMPLE_RATE)
+                        except Exception:
+                            pass
                     self._recorded += len(block)
                     if self._wav:
                         pcm = (np.clip(block, -1.0, 1.0) * 32767).astype("<i2")

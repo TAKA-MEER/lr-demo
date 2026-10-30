@@ -222,6 +222,14 @@ class App:
         # fills the sheet (speaker_detector.py).
         self.main_mic = settings.get("main_mic") or ""
         self.bt_mic = settings.get("bt_mic") or ""
+        # How much of a sentence's speech the earphone's wearer must account
+        # for to count as our side (default 0.3); "speaker_share" in
+        # app_settings.json, to tune for a particular earphone.
+        try:
+            share = settings.get("speaker_share")
+            self.speaker_share = min(0.9, max(0.05, float(share))) if share is not None else None
+        except (TypeError, ValueError):
+            self.speaker_share = None
         self._session_detector = None
         self._bt_level_checked = False
         self.session = None
@@ -1612,6 +1620,8 @@ class App:
                 self._log(t("bt_mic_not_found", name=self.bt_mic))
             else:
                 detector = SpeakerDetector()
+                if getattr(self, "speaker_share", None) is not None:
+                    detector.SEGMENT_ACTIVE_RATIO = self.speaker_share
         session = ListeningSession(
             on_entry=lambda audio, start: entries.put((audio, start)),
             on_stopped=lambda reason: self.event_queue.put(("session_ended", reason)),
@@ -1620,6 +1630,7 @@ class App:
             device=self._main_mic_device(),
             bt_device=bt_device,
             on_bt_audio=detector.add_audio if detector else None,
+            on_audio=detector.add_main_audio if detector else None,
             bt_wav_path=(os.path.splitext(wav_path)[0] + "_bt.wav") if (wav_path and detector) else None,
         )
         try:
@@ -1742,7 +1753,8 @@ class App:
             return None
         end = start + len(audio) / AUDIO_SAMPLE_RATE
         try:
-            segments = transcriber.transcribe_segments(audio, **self._hints())
+            segments = transcriber.transcribe_segments(
+                audio, word_timestamps=self._session_detector is not None, **self._hints())
         except Exception as e:
             self._log(t("transcription_error", error=str(e)))
             return None
@@ -1809,6 +1821,8 @@ class App:
         steps = self._handle_transcript(text, log_transcript=False, log=notes.append) or []
         # "No keyword heard" is already said by the empty preview.
         notes = [n for n in notes if n != t("no_keyword_heard", text=text)]
+        for sentence in self._hint_sentence_echoes(text):
+            notes.append(t("hint_sentence_echo", sentence=sentence))
         return self._describe_steps(steps), notes
 
     # Wording that appears in the example-sentence hint but that nobody
@@ -1826,6 +1840,26 @@ class App:
         core = "".join(ch for ch in text if ch.isalnum())
         flat_hint = "".join(ch for ch in hint if ch.isalnum())
         return len(core) >= 6 and core in flat_hint
+
+    @staticmethod
+    def _flat(text):
+        return "".join(ch for ch in unicodedata.normalize("NFKC", text) if ch.isalnum() or ch == ".")
+
+    def _hint_sentence_echoes(self, text):
+        """Sentences of `text` that are word for word a value sentence of
+        the recognition hint (「励磁電流は1.42です」 — the latest value in
+        the sheet). In the two-person test Whisper wrote exactly that where
+        「備考、特になし」 was said. A real reading can match too (the same
+        変圧比 for every unit), so it is only pointed out, not dropped."""
+        hint = self._style_hint() or ""
+        hint_sentences = {self._flat(h) for h in hint.split("。") if any(ch.isdigit() for ch in h)}
+        hint_sentences.discard("")
+        echoes = []
+        for sentence in re.split(r"[。、]", text):
+            flat = self._flat(sentence)
+            if len(flat) >= 4 and flat in hint_sentences:
+                echoes.append(sentence.strip())
+        return echoes
 
     def _describe_steps(self, steps):
         parts = []

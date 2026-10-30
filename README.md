@@ -325,9 +325,16 @@ author's permission).
 - Only **our side's** sentences can fill the sheet. The client's are
   logged as `(client)` and shown greyed out and unticked in the review
   window; nothing of them is written.
-- Each line shows the earphone's evidence: 「［自社 82%］…」 means its
-  wearer was speaking during 82 % of that sentence (above 30 % counts
-  as our side). A value near 30 % is a close call worth checking.
+- Each line shows the earphone's evidence: 「［自社 82%］…」 means 82 % of
+  the speech in that sentence was its wearer's (above 30 % counts as our
+  side; `"speaker_share": 0.2` in `app_settings.json` changes that). Only
+  time in which someone is speaking counts — the main microphone tells —
+  so pauses and Whisper's loose sentence ends don't count against the
+  wearer. In the two-person test this put our side at 62–97 % and the
+  client at 0–17 %. A value near 30 % is a close call worth checking.
+- When Whisper puts both people's words into one sentence, the sentence
+  is cut where the speaker changes (Whisper's word times are used for
+  this, which makes recognition a little slower in such sessions).
 - The earphone's timing is taken from when its sound arrives, not from
   its own sample count: Bluetooth delivered 0.3 % too little in the
   first test, which would have put it 11 s out of step after an hour.
@@ -810,7 +817,7 @@ site, as transcribed by six Whisper model sizes, mistakes included —
 through the app's actual parsing and row logic against a temporary
 workbook, and checks what ends up in each cell. It also runs every
 module's built-in checks. It needs no microphone, speech model or
-window and takes a few seconds; the last line reads "99 of 99 checks
+window and takes a few seconds; the last line reads "100 of 100 checks
 passed" (the count grows as checks are added) when all is well. A
 `[FAIL]` line shows what was expected and what happened instead.
 
@@ -1158,9 +1165,14 @@ LR-system（議事録システム）の話者判定です（`speaker_detector.py
 - シートに入力できるのは **自社側** の文だけです。相手方の文はログに
   「（相手方）」として表示され、確認ウィンドウでは灰色・チェックなしで表示
   されます。書き込まれることはありません。
-- 各行に判定の根拠が表示されます：「［自社 82%］…」は、その文の82%の時間で
-  装着者が話していたという意味です（30%を超えると自社側）。30%に近い値は
-  判定がきわどいので、確認してください。
+- 各行に判定の根拠が表示されます：「［自社 82%］…」は、その文の発話の82%が
+  装着者のものだったという意味です（30%を超えると自社側。`app_settings.json` に
+  `"speaker_share": 0.2` のように書くと変更できます）。誰かが話している時間だけを
+  数えるため（メインのマイクで判断）、間や Whisper の文の終わりのずれが装着者に
+  不利になりません。2人でのテストでは、自社側が62〜97%、相手方が0〜17%でした。
+  30%に近い値は判定がきわどいので、確認してください。
+- Whisper が2人の言葉を1つの文にまとめた場合は、話者が変わる所で文を分けます
+  （Whisper の単語ごとの時刻を使うため、この場合は認識が少し遅くなります）。
 - イヤホンの音声の時刻は、イヤホン自身のサンプル数ではなく、音声が届いた時刻
   から決めます。最初のテストでは Bluetooth の音声が0.3%少なく届いており、
   そのままでは1時間で11秒ずれるところでした。
@@ -1618,7 +1630,7 @@ venv\Scripts\python tests\field_test.py
 行の処理に通し、一時的なワークブックの各セルに何が入るかを確認します。あわせて
 各モジュールに組み込まれたチェックも実行します。マイク、音声認識モデル、
 ウィンドウは不要で、数秒で終わります。すべて正常なら最後の行に
-「99 of 99 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
+「100 of 100 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
 値と実際に書き込まれた値が表示されます。
 
 音声認識そのもの、ノイズ除去、録音の分割、GUI は対象外です。これらは実際の

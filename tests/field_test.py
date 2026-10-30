@@ -650,6 +650,15 @@ def test_commands_and_numbers():
            ("TR-90527", None, None)])
     s.close()
 
+    # Two-person test: Whisper wrote the hint's 「励磁電流は1.42です」 (the
+    # sheet's latest value) where 「備考、特になし」 was said.
+    s = Session(existing_rows=[{"製造番号": "TR-90602", "励磁電流(A)": 1.42}])
+    notes = s.app._preview_transcript("判定は合格です。励磁電流は1.42です。次の行へ。")[1]
+    other = s.app._preview_transcript("判定は合格です。励磁電流は0.81です。")[1]
+    check("a sentence that is word for word the hint's latest value is pointed out (not dropped)",
+          ("hint_sentence_echo" in notes, "hint_sentence_echo" in other), (True, False))
+    s.close()
+
     # A copy of the workbook (same columns) starts with the settings made
     # for the original, instead of none.
     folder = tempfile.mkdtemp(prefix="field_test_copy_")
@@ -970,9 +979,14 @@ def test_session():
     class FakeTranscriber:
         def __init__(self, texts):
             self.texts = iter(texts)
-        def transcribe_segments(self, audio, vocabulary_hint=None, style_hint=None):
-            # One sentence covering the whole entry.
-            return [(0.0, len(audio) / 16000, next(self.texts))]
+        def transcribe_segments(self, audio, vocabulary_hint=None, style_hint=None, word_timestamps=False):
+            # One sentence covering the whole entry (with word times: one
+            # "word" per character, spread evenly over it).
+            text, length = next(self.texts), len(audio) / 16000
+            if not word_timestamps:
+                return [(0.0, length, text)]
+            step = length / len(text)
+            return [(0.0, length, text, [(k * step, (k + 1) * step, ch) for k, ch in enumerate(text)])]
 
     class FakeButton:
         def __init__(self): self.options = {}

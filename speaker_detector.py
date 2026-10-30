@@ -37,75 +37,120 @@ OUR_SIDE = "our_side"
 CLIENT = "client"
 
 
+class _Levels:
+    """One microphone's sound as 50 ms frame levels (dB, int16 scale as
+    in the original) with their session times. Fed from one thread."""
+
+    def __init__(self, keep_seconds):
+        self.keep_seconds = keep_seconds
+        self.t = collections.deque()
+        self.db = collections.deque()
+        self.pending = np.zeros(0, dtype=np.float32)   # samples short of a whole frame
+        self.pending_end = 0.0
+
+    def add(self, audio, start_time, lock):
+        frame_len = int(SAMPLE_RATE * FRAME_SEC)
+        audio = np.asarray(audio, dtype=np.float32)
+        if len(self.pending) and abs(self.pending_end - start_time) < 0.05:
+            start_time -= len(self.pending) / SAMPLE_RATE
+            audio = np.concatenate([self.pending, audio])
+        n = len(audio) // frame_len
+        self.pending = audio[n * frame_len:]
+        self.pending_end = start_time + len(audio) / SAMPLE_RATE
+        if n == 0:
+            return None
+        x = audio[: n * frame_len].reshape(n, frame_len) * 32768.0
+        db = 10 * np.log10((x ** 2).mean(axis=1) + 1.0)
+        with lock:
+            for i in range(n):
+                self.t.append(start_time + i * FRAME_SEC)
+                self.db.append(float(db[i]))
+            cutoff = start_time + n * FRAME_SEC - self.keep_seconds
+            while self.t and self.t[0] < cutoff:
+                self.t.popleft()
+                self.db.popleft()
+        return db
+
+    def arrays(self):
+        return np.fromiter(self.t, dtype=np.float64), np.fromiter(self.db, dtype=np.float64)
+
+
 class SpeakerDetector:
     # Values as tuned in LR-system's second evaluation (testing/CHANGELOG.md
     # there): speaker accuracy 0.88-0.99 against 0.80-0.92 for its old method.
-    HISTORY_SECONDS = 60.0       # earphone sound used to set the threshold
+    HISTORY_SECONDS = 60.0       # sound used to set the thresholds
     MARGIN_DB = 16.0             # how far below the wearer's speech still counts as speech
-    FLOOR_MARGIN_DB = 6.0        # ...and how far above the noise floor it must be
+    FLOOR_MARGIN_DB = 6.0        # ...and how far above the earphone's noise floor it must be
     MIN_DYNAMIC_DB = 10.0        # no speech louder than the floor by this much -> nobody wearing it spoke
-    SEGMENT_ACTIVE_RATIO = 0.3   # share of a sentence's frames the wearer must be speaking in
+    SEGMENT_ACTIVE_RATIO = 0.3   # share of the speech the wearer must account for
+    # Added here: the main microphone, to count only the time someone is
+    # actually speaking. Without it, pauses — and Whisper's sentence times,
+    # which often run on into the silence after a sentence — counted as
+    # "the wearer is not speaking": in the two-person test our side scored
+    # only 18-58 % and one of its sentences was taken for the client's.
+    # Speech on the main microphone: this much above its noise floor.
+    MAIN_SPEECH_DB = 10.0
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._t = collections.deque()    # frame start times (s)
-        self._db = collections.deque()   # frame levels (dB, int16 scale as in the original)
+        self._bt = _Levels(self.HISTORY_SECONDS * 2)
+        self._main = _Levels(self.HISTORY_SECONDS * 2)
         self.frames_total = 0
         self.peak_db = None
-        self._pending = np.zeros(0, dtype=np.float32)   # samples short of a whole frame
-        self._pending_end = 0.0
 
     def add_audio(self, audio, start_time):
         """Earphone sound: float32 samples in [-1, 1] starting at
-        `start_time` seconds into the session. Blocks of any size; what
-        doesn't fill a whole 50 ms frame is kept for the next block."""
-        frame_len = int(SAMPLE_RATE * FRAME_SEC)
-        audio = np.asarray(audio, dtype=np.float32)
-        if len(self._pending) and abs(self._pending_end - start_time) < 0.05:
-            start_time -= len(self._pending) / SAMPLE_RATE
-            audio = np.concatenate([self._pending, audio])
-        n = len(audio) // frame_len
-        self._pending = audio[n * frame_len:]
-        self._pending_end = start_time + len(audio) / SAMPLE_RATE
-        if n == 0:
-            return
-        x = audio[: n * frame_len].reshape(n, frame_len) * 32768.0
-        db = 10 * np.log10((x ** 2).mean(axis=1) + 1.0)
-        with self._lock:
-            for i in range(n):
-                self._t.append(start_time + i * FRAME_SEC)
-                self._db.append(float(db[i]))
-            self.frames_total += n
+        `start_time` seconds into the session, in blocks of any size."""
+        db = self._bt.add(audio, start_time, self._lock)
+        if db is not None:
+            self.frames_total += len(db)
             top = float(db.max())
             self.peak_db = top if self.peak_db is None else max(self.peak_db, top)
-            cutoff = start_time + n * FRAME_SEC - self.HISTORY_SECONDS * 2
-            while self._t and self._t[0] < cutoff:
-                self._t.popleft()
-                self._db.popleft()
+
+    def add_main_audio(self, audio, start_time):
+        """The main microphone's sound, the same way (optional: without it,
+        silence counts as the wearer not speaking, as in the original)."""
+        self._main.add(audio, start_time, self._lock)
 
     @property
     def covered_until(self):
         """Up to when (s into the session) earphone sound has arrived."""
         with self._lock:
-            return self._t[-1] + FRAME_SEC if self._t else 0.0
+            return self._bt.t[-1] + FRAME_SEC if self._bt.t else 0.0
 
     def active_ratio(self, a, b):
-        """Share of [a, b) in which the wearer was speaking; None if there
-        is no earphone sound for it."""
+        """How much of the speech in [a, b) was the wearer's (0-1); None if
+        there is no earphone sound for it, or nobody spoke."""
         with self._lock:
-            if not self._t:
+            if not self._bt.t:
                 return None
-            t = np.fromiter(self._t, dtype=np.float64)
-            db = np.fromiter(self._db, dtype=np.float64)
+            t, db = self._bt.arrays()
+            mt, mdb = self._main.arrays()
         hist = db[(t >= b - self.HISTORY_SECONDS) & (t < b)]
-        sel = db[(t >= a) & (t < b)]
-        if len(sel) == 0 or len(hist) < 20:
+        in_window = (t >= a) & (t < b)
+        if not in_window.any() or len(hist) < 20:
             return None
         floor, peak = np.percentile(hist, 20), np.percentile(hist, 98)
         if peak - floor < self.MIN_DYNAMIC_DB:   # the wearer hasn't spoken lately
             return 0.0
         threshold = max(floor + self.FLOOR_MARGIN_DB, peak - self.MARGIN_DB)
-        return float((sel > threshold).mean())
+        active = db[in_window] > threshold
+        main_hist = mdb[(mt >= b - self.HISTORY_SECONDS) & (mt < b)]
+        main_in = (mt >= a) & (mt < b)
+        if len(main_hist) < 20 or not main_in.any():
+            return float(active.mean())          # earphone only, as in LR-system
+        # Count 50 ms slots in which someone spoke: the wearer (earphone)
+        # or anyone (main microphone). The wearer's share of those.
+        slots = int(np.ceil((b - a) / FRAME_SEC)) + 1
+        wearer = np.zeros(slots, dtype=bool)
+        anyone = np.zeros(slots, dtype=bool)
+        wearer[((t[in_window] - a) / FRAME_SEC).astype(int).clip(0, slots - 1)[active]] = True
+        speech = mdb[main_in] > np.percentile(main_hist, 20) + self.MAIN_SPEECH_DB
+        anyone[((mt[main_in] - a) / FRAME_SEC).astype(int).clip(0, slots - 1)[speech]] = True
+        anyone |= wearer
+        if not anyone.any():
+            return None
+        return float(wearer.sum() / anyone.sum())
 
     def label(self, a, b):
         """our_side or client for the time [a, b) (s into the session).
@@ -118,37 +163,88 @@ class SpeakerDetector:
         HISTORY_SECONDS, or None before any sound has arrived — to tell
         the user when the earphone microphone hears nothing useful."""
         with self._lock:
-            if len(self._db) < 20:
+            if len(self._bt.db) < 20:
                 return None
-            db = np.fromiter(self._db, dtype=np.float64)
-            t = np.fromiter(self._t, dtype=np.float64)
+            t, db = self._bt.arrays()
         recent = db[t >= t[-1] - self.HISTORY_SECONDS]
         return float(np.percentile(recent, 20)), float(np.percentile(recent, 98))
+
+
+# A change of speaker shorter than this inside a sentence is taken as
+# noise in the timing, not a real change (Whisper's word times are good
+# to a tenth of a second or so).
+MIN_TURN_SECONDS = 0.6
+MIN_TURN_WORDS = 3
 
 
 def label_segments(detector, segments, offset):
     """
     Whisper's sentences of one entry, labelled and merged: `segments` are
-    (start, end, text) in seconds from the start of the entry, which
-    begins `offset` seconds into the session. Consecutive sentences of the
-    same speaker are joined. Returns [(speaker, start, end, text, share)]
-    with session times; share is how much of that time the wearer was
-    speaking (0-1, None without earphone sound) — how clear the call was.
+    (start, end, text) or (start, end, text, words) in seconds from the
+    start of the entry, which begins `offset` seconds into the session;
+    words are (start, end, word) when Whisper gave word times. With word
+    times, a sentence holding both speakers (Whisper put the client's
+    remark into the wearer's sentence in the two-person test) is cut where
+    the speaker changes. Consecutive parts of the same speaker are
+    joined. Returns [(speaker, start, end, text, share)] with session
+    times; share is how much of that part's speech was the wearer's (0-1,
+    None without earphone sound) — how clear the call was.
     """
+    units = []
+    for segment in segments:
+        start, end, text = segment[:3]
+        words = segment[3] if len(segment) > 3 else None
+        if words:
+            units.extend((offset + ws, offset + max(we, ws + 0.05), w) for ws, we, w in words if w)
+        elif text.strip():
+            units.append((offset + start, offset + max(end, start + 0.1), text.strip()))
+    if not units:
+        return []
+
+    speakers = []
+    for a, b, _text in units:
+        ratio = detector.active_ratio(a - 0.1, b + 0.1)
+        speakers.append(None if ratio is None else
+                        OUR_SIDE if ratio > detector.SEGMENT_ACTIVE_RATIO else CLIENT)
+    # Units nobody could be heard in take their neighbour's speaker.
+    for i in range(len(speakers)):
+        if speakers[i] is None:
+            speakers[i] = speakers[i - 1] if i else next((x for x in speakers if x), CLIENT)
+
+    def runs():
+        out, i = [], 0
+        while i < len(units):
+            j = i
+            while j + 1 < len(units) and speakers[j + 1] == speakers[i]:
+                j += 1
+            out.append((i, j))
+            i = j + 1
+        return out
+
+    # Very short turns are smoothed away: they join the longer neighbour.
+    changed = True
+    while changed:
+        changed = False
+        current = runs()
+        if len(current) < 2:
+            break
+        for k, (i, j) in enumerate(current):
+            duration = units[j][1] - units[i][0]
+            if duration < MIN_TURN_SECONDS and j - i + 1 < MIN_TURN_WORDS:
+                neighbours = [current[n] for n in (k - 1, k + 1) if 0 <= n < len(current)]
+                ni, nj = max(neighbours, key=lambda r: units[r[1]][1] - units[r[0]][0])
+                for x in range(i, j + 1):
+                    speakers[x] = speakers[ni]
+                changed = True
+                break
+
     groups = []
-    for start, end, text in segments:
-        text = text.strip()
-        if not text:
-            continue
-        a = offset + start
-        b = offset + max(end, start + 0.1)
-        speaker = detector.label(a, b)
-        if groups and groups[-1][0] == speaker:
-            sp, ga, _gb, gt = groups[-1]
-            groups[-1] = (sp, ga, b, gt + text)
-        else:
-            groups.append((speaker, a, b, text))
-    return [(speaker, a, b, text, detector.active_ratio(a, b)) for speaker, a, b, text in groups]
+    for i, j in runs():
+        a, b = units[i][0], units[j][1]
+        text = "".join(u[2] for u in units[i:j + 1]).strip()
+        if text:
+            groups.append((speakers[i], a, b, text, detector.active_ratio(a, b)))
+    return groups
 
 
 if __name__ == "__main__":
@@ -181,6 +277,26 @@ if __name__ == "__main__":
           [(OUR_SIDE, 5, 9, "巻線抵抗は0.452です。"), (CLIENT, 10, 14, "規格内ですね。")])
     shares = [share for *_rest, share in label_segments(det, [(0.5, 4.0, "巻線抵抗は0.452です。"), (5.5, 9.0, "規格内ですね。")], 5.0)]
     check("each part says how much of it the wearer was speaking", (shares[0] > 0.8, shares[1] < 0.1), (True, True))
+    # With the main microphone too: pauses and Whisper's loose sentence
+    # ends no longer count against the wearer.
+    both = SpeakerDetector()
+    room = earphone([(5, 0.002), (5, 0.05), (5, 0.1), (5, 0.05), (5, 0.002)])   # main mic: everyone
+    bt = earphone([(5, 0.002), (5, 0.2), (5, 0.006), (5, 0.2), (5, 0.002)])     # earphone: the wearer
+    for i in range(0, len(bt), 512):
+        both.add_audio(bt[i:i + 512], i / SAMPLE_RATE)
+        both.add_main_audio(room[i:i + 512], i / SAMPLE_RATE)
+    check("a sentence of the wearer's whose time runs on into 3 s of silence is still our side",
+          (both.label(15.5, 23.5), round(both.active_ratio(15.5, 23.5), 1)), (OUR_SIDE, 1.0))
+    check("...the client still client", (both.label(10.5, 14.5), both.active_ratio(10.5, 14.5) < 0.1), (CLIENT, True))
+    words = [(0.0 + 0.4 * k, 0.4 * k + 0.35, w) for k, w in enumerate("巻線抵抗は0.452です。")]
+    words += [(5.5 + 0.4 * k, 5.5 + 0.4 * k + 0.35, w) for k, w in enumerate("前回より低いですね。")]
+    check("one Whisper sentence holding both speakers is cut where the speaker changes (word times)",
+          [(sp, t) for sp, _a, _b, t, _s in label_segments(both, [(0.0, 9.5, "…", words)], 5.0)],
+          [(OUR_SIDE, "巻線抵抗は0.452です。"), (CLIENT, "前回より低いですね。")])
+    blip = [(0.4 * k, 0.4 * k + 0.35, w) for k, w in enumerate("温度上昇は46度でした。")]
+    blip[3] = (10.2, 10.5, blip[3][2])   # one word mistimed into the client's turn
+    check("a single mistimed word does not split the sentence",
+          [sp for sp, *_rest in label_segments(both, [(0.0, 4.5, "…", blip)], 5.0)], [OUR_SIDE])
     quiet = SpeakerDetector()
     quiet.add_audio(earphone([(10, 0.002)]), 0.0)
     check("an earphone that only ever hears quiet: everything is client", quiet.label(2, 8), CLIENT)

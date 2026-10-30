@@ -159,7 +159,8 @@ class Transcriber:
         segments = self.transcribe_segments(audio_float32, sample_rate, vocabulary_hint, style_hint)
         return "".join(text for _start, _end, text in segments).strip()
 
-    def transcribe_segments(self, audio_float32, sample_rate=16000, vocabulary_hint=None, style_hint=None):
+    def transcribe_segments(self, audio_float32, sample_rate=16000, vocabulary_hint=None, style_hint=None,
+                            word_timestamps=False):
         """
         audio_float32: 1D numpy array, mono, float32, values in [-1, 1]
         vocabulary_hint: optional list of words/phrases Whisper should be
@@ -177,8 +178,12 @@ class Transcriber:
                           recording that combination was the best of ten
                           tried (8/8 fields, against 6/8 with the word
                           list alone — tools/accuracy_test.py).
-        Returns Whisper's sentences as [(start, end, text)], times in
-        seconds from the start of the audio (used to tell who said each
+        word_timestamps: also time each word (a little slower), so a
+                          sentence holding two speakers can be cut where
+                          the speaker changes.
+        Returns Whisper's sentences as [(start, end, text)] — with
+        word_timestamps, [(start, end, text, [(start, end, word)])] — times
+        in seconds from the start of the audio (used to tell who said each
         one — speaker_detector.py).
         """
         if self.fill_silence:
@@ -195,6 +200,7 @@ class Transcriber:
         base_kwargs = dict(
             language=self.language,
             beam_size=5,
+            word_timestamps=word_timestamps,
             vad_filter=self.vad_enabled,
             # Each push-to-talk clip is independent; don't let leftover
             # context from a previous (possibly wrong) guess bias this one.
@@ -215,7 +221,16 @@ class Transcriber:
                     segments, _info = self.model.transcribe(audio_float32, **kwargs)
             else:
                 segments, _info = self.model.transcribe(audio_float32, **kwargs)
-            return [(seg.start, seg.end, seg.text.strip()) for seg in segments if seg.text.strip()]
+            out = []
+            for seg in segments:
+                if not seg.text.strip():
+                    continue
+                if word_timestamps:
+                    words = [(w.start, w.end, w.word) for w in (getattr(seg, "words", None) or [])]
+                    out.append((seg.start, seg.end, seg.text.strip(), words))
+                else:
+                    out.append((seg.start, seg.end, seg.text.strip()))
+            return out
 
         try:
             return _run(use_prompt=True)
