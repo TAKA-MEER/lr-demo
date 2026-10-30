@@ -325,6 +325,12 @@ author's permission).
 - Only **our side's** sentences can fill the sheet. The client's are
   logged as `(client)` and shown greyed out and unticked in the review
   window; nothing of them is written.
+- Each line shows the earphone's evidence: 「［自社 82%］…」 means its
+  wearer was speaking during 82 % of that sentence (above 30 % counts
+  as our side). A value near 30 % is a close call worth checking.
+- The earphone's timing is taken from when its sound arrives, not from
+  its own sample count: Bluetooth delivered 0.3 % too little in the
+  first test, which would have put it 11 s out of step after an hour.
 - The transcript keeps every sentence with its speaker, and the
   earphone's sound is kept next to the session's recording
   (`…_bt.wav`), so the session can be used for minutes later.
@@ -1152,6 +1158,12 @@ LR-system（議事録システム）の話者判定です（`speaker_detector.py
 - シートに入力できるのは **自社側** の文だけです。相手方の文はログに
   「（相手方）」として表示され、確認ウィンドウでは灰色・チェックなしで表示
   されます。書き込まれることはありません。
+- 各行に判定の根拠が表示されます：「［自社 82%］…」は、その文の82%の時間で
+  装着者が話していたという意味です（30%を超えると自社側）。30%に近い値は
+  判定がきわどいので、確認してください。
+- イヤホンの音声の時刻は、イヤホン自身のサンプル数ではなく、音声が届いた時刻
+  から決めます。最初のテストでは Bluetooth の音声が0.3%少なく届いており、
+  そのままでは1時間で11秒ずれるところでした。
 - 書き起こしファイルには全ての文が話者付きで残り、イヤホンの音声もセッションの
   録音の隣（`…_bt.wav`）に保存されるため、後で議事録にも使えます。
 - **値を読み上げる自社側の人は全員イヤホンを付けてください** — 付けていない人は

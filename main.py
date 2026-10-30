@@ -1760,30 +1760,45 @@ class App:
             while detector.covered_until < end and time.monotonic() < deadline:
                 time.sleep(0.1)
             labelled = label_segments(detector, segments, start)
-            text = "".join(seg_text for speaker, _a, _b, seg_text in labelled if speaker == OUR_SIDE).strip()
-            client_text = "".join(seg_text for speaker, _a, _b, seg_text in labelled if speaker != OUR_SIDE).strip()
-            for speaker, _a, _b, _text in labelled:
+            text = "".join(g[3] for g in labelled if g[0] == OUR_SIDE).strip()
+            client_text = "".join(g[3] for g in labelled if g[0] != OUR_SIDE).strip()
+            for speaker, *_rest in labelled:
                 self._speaker_counts[speaker] = self._speaker_counts.get(speaker, 0) + 1
         if not text and not client_text:
             return None
-        for speaker, _a, _b, seg_text in (labelled or [(OUR_SIDE, 0, 0, text)]):
-            self.event_queue.put(("transcript", seg_text if detector is None else
-                                  t("speaker_line", speaker=t(f"speaker_{speaker}"), text=seg_text)))
+
+        def share_of(speaker):
+            """How much of their part the wearer was speaking, e.g. 「82%」
+            — the earphone's evidence, to see how clear each call was."""
+            shares = [g[4] for g in labelled if g[0] == speaker and g[4] is not None]
+            if not shares:
+                return "—"
+            return f"{round(100 * (min(shares) if speaker == OUR_SIDE else max(shares)))}%"
+
+        for speaker, _a, _b, seg_text, share in (labelled or [(OUR_SIDE, 0, 0, text, None)]):
+            self.event_queue.put(("transcript", seg_text if detector is None else t(
+                "speaker_line", speaker=t(f"speaker_{speaker}"),
+                share="—" if share is None else f"{round(100 * share)}%", text=seg_text)))
         preview, notes = self._preview_transcript(text) if text else ("", [])
         if text and self._looks_like_hint_echo(text):
             notes.insert(0, t("hint_echo"))
         if text:
-            self._log(t("session_heard", time=format_offset(start), text=text,
-                        preview=preview or t("preview_nothing")))
+            line = t("session_heard", time=format_offset(start), text=text,
+                     preview=preview or t("preview_nothing"))
+            if detector is not None:
+                line = t("session_heard_ours", line=line, share=share_of(OUR_SIDE))
+            self._log(line)
         if client_text:
-            self._log(t("session_heard_client", time=format_offset(start), text=client_text))
+            self._log(t("session_heard_client", time=format_offset(start), text=client_text,
+                        share=share_of("client")))
         for note in notes:
             self._log("      ⚠ " + note)
         record = {"start": start, "end": end, "text": text, "would_write": bool(preview)}
         if detector is not None:
             record["client"] = client_text
-            record["segments"] = [{"speaker": speaker, "start": round(a, 2), "end": round(b, 2), "text": seg_text}
-                                  for speaker, a, b, seg_text in labelled]
+            record["segments"] = [{"speaker": speaker, "start": round(a, 2), "end": round(b, 2), "text": seg_text,
+                                   "share": None if share is None else round(share, 2)}
+                                  for speaker, a, b, seg_text, share in labelled]
         return record
 
     def _preview_transcript(self, text):

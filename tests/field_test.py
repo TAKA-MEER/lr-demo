@@ -1048,21 +1048,38 @@ def test_session():
         # during the 1st and 3rd entries, only faintly during the 2nd —
         # the client speaking.
         rng = np.random.default_rng(1)
+        mic_frames = frames([(0.5, 0), (1.5, 1), (1.5, 0), (1.0, 1), (1.5, 0), (1.5, 1), (1.5, 0)])
+        earphone_sound = np.concatenate([rng.normal(0, level, int(sec * 16000)).astype(np.float32)
+                                         for sec, level in [(0.5, 0.002), (1.5, 0.2), (4.0, 0.004),
+                                                            (1.5, 0.2), (1.5, 0.002)]])
+        fake_now = [0.0]
+        streams = {}
 
-        class FakeEarphone(FakeMicrophone):
+        class InStep:
+            """Both microphones, played together in real-time order on a
+            pretend clock (the session times the earphone by arrival)."""
+            def __init__(self, samplerate, channels, dtype, blocksize, callback, device=None):
+                self.callback = callback
+                streams["earphone" if device == 7 else "mic"] = self
             def start(self):
+                if len(streams) < 2:
+                    return
                 def play():
-                    sound = np.concatenate([rng.normal(0, level, int(sec * 16000)).astype(np.float32)
-                                            for sec, level in [(0.5, 0.002), (1.5, 0.2), (4.0, 0.004),
-                                                               (1.5, 0.2), (1.5, 0.002)]])
-                    for i in range(0, len(sound) - 511, 512):
-                        self.callback(sound[i:i + 512].reshape(-1, 1), 512, None, None)
+                    events = [((i + 1) * 512 / 16000, "mic", f) for i, f in enumerate(mic_frames)]
+                    events += [((i + 512) / 16000, "earphone", earphone_sound[i:i + 512])
+                               for i in range(0, len(earphone_sound) - 511, 512)]
+                    for when, which, block in sorted(events, key=lambda e: (e[0], e[1])):
+                        fake_now[0] = when
+                        streams[which].callback(block.reshape(-1, 1), len(block), None, None)
                 threading.Thread(target=play, daemon=True).start()
+            def stop(self): pass
+            def close(self): pass
 
-        class TestSessionWithEarphone(TestSession):
+        class TestSessionWithEarphone(session_recorder.ListeningSession):
             def __init__(self, **kwargs):
-                kwargs["bt_input_stream"] = FakeEarphone
-                super().__init__(**kwargs)
+                streams.clear()
+                super().__init__(speech_prob=lambda f: 0.9 if f[0] > 0.5 else 0.05, input_stream=InStep,
+                                 bt_input_stream=InStep, clock=lambda: fake_now[0], **kwargs)
 
         main.ListeningSession = TestSessionWithEarphone
         real_resolve = main.resolve_input_device
@@ -1079,7 +1096,7 @@ def test_session():
                   [(r["text"], r.get("client")) for r in app._session_records],
                   [(spoken[0], ""), ("", spoken[1]), (spoken[2], "")])
             check("...the client's words are logged as the client's, not previewed",
-                  (s.logs.count("session_heard"), s.logs.count("session_heard_client")), (2, 1))
+                  (s.logs.count("session_heard_ours"), s.logs.count("session_heard_client")), (2, 1))
             check("...and the earphone's own recording is kept next to the session's",
                   os.path.exists(os.path.splitext(app.session.wav_path)[0] + "_bt.wav"), True)
             transcript_path = app._session_transcript.path

@@ -131,8 +131,9 @@ def label_segments(detector, segments, offset):
     Whisper's sentences of one entry, labelled and merged: `segments` are
     (start, end, text) in seconds from the start of the entry, which
     begins `offset` seconds into the session. Consecutive sentences of the
-    same speaker are joined. Returns [(speaker, start, end, text)] with
-    session times.
+    same speaker are joined. Returns [(speaker, start, end, text, share)]
+    with session times; share is how much of that time the wearer was
+    speaking (0-1, None without earphone sound) — how clear the call was.
     """
     groups = []
     for start, end, text in segments:
@@ -147,7 +148,7 @@ def label_segments(detector, segments, offset):
             groups[-1] = (sp, ga, b, gt + text)
         else:
             groups.append((speaker, a, b, text))
-    return groups
+    return [(speaker, a, b, text, detector.active_ratio(a, b)) for speaker, a, b, text in groups]
 
 
 if __name__ == "__main__":
@@ -175,9 +176,11 @@ if __name__ == "__main__":
     check("no earphone sound for that time -> client", det.label(30, 35), CLIENT)
     check("earphone sound has arrived up to the end", round(det.covered_until, 1), 20.0)
     check("one entry with both speakers is split in two, in order",
-          [(s, round(a), round(b), t) for s, a, b, t in
+          [(s, round(a), round(b), t) for s, a, b, t, _share in
            label_segments(det, [(0.0, 2.0, "巻線抵抗は"), (2.0, 4.0, "0.452です。"), (5.5, 9.0, "規格内ですね。")], 5.0)],
           [(OUR_SIDE, 5, 9, "巻線抵抗は0.452です。"), (CLIENT, 10, 14, "規格内ですね。")])
+    shares = [share for *_rest, share in label_segments(det, [(0.5, 4.0, "巻線抵抗は0.452です。"), (5.5, 9.0, "規格内ですね。")], 5.0)]
+    check("each part says how much of it the wearer was speaking", (shares[0] > 0.8, shares[1] < 0.1), (True, True))
     quiet = SpeakerDetector()
     quiet.add_audio(earphone([(10, 0.002)]), 0.0)
     check("an earphone that only ever hears quiet: everything is client", quiet.label(2, 8), CLIENT)
