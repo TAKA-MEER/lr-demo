@@ -350,6 +350,34 @@ author's permission).
 - Push-to-talk and "Import Recording" don't use the earphone; they work
   as before.
 
+### Minutes of a witness test (議事録)
+
+After a session recorded with the Bluetooth earphone, **"Minutes..."**
+(bottom right) writes the minutes of the test as a Word file — the
+points discussed with the client, what each side asked and answered,
+their status (合意済み / 継続協議 / 保留), and the actions agreed with who
+does them and by when. It is the LR-system minutes project's method,
+ported with its author's permission (`minutes/`): a local LLM reads the
+labelled transcript in two stages. Nothing leaves the PC.
+
+1. Click **"Minutes..."** and choose the session's transcript
+   (`voice_sessions\….transcript.jsonl` next to the sheet).
+2. Fill in the header: test name, location, date (the session's), and
+   the attendees of each side (remembered for next time).
+3. **"Write minutes"**. It takes a few minutes for a 30-minute test; the
+   status line shows the progress. The speech model is taken off the
+   graphics card while the LLM works (both don't fit on an 8 GB card)
+   and loaded again afterwards, so sessions and push-to-talk wait.
+4. The minutes are saved next to the sheet as
+   `議事録_<session>.docx`, and the app offers to open them.
+
+Needs **Ollama for Windows** and its model — see Setup, step 4b. A
+session recorded without the earphone can still be used, but then it
+isn't known who said what, and the minutes are less accurate. The LLM
+writes what was said; read the minutes through before sending them. The
+model and other LLM settings can be changed with
+`"minutes": {"model": "qwen3.5:9b"}` in `app_settings.json`.
+
 ### Importing a full recording (not just live push-to-talk)
 
 If you'd rather record a whole inspection session on a phone or recorder
@@ -474,6 +502,24 @@ update it from nvidia.com if unsure). Then tick **"Use the NVIDIA
 graphics card (GPU)"** in Speech Settings. The app checks the card,
 driver and libraries before using it and says in the log what's missing
 if anything is.
+
+### 4b. Optional: minutes with a local LLM (Ollama)
+
+Only for "Minutes..." (witness-test minutes). Needs an NVIDIA graphics
+card with 8 GB or more.
+
+1. Install **Ollama for Windows** from <https://ollama.com/download>
+   (a normal installer — no Docker). It starts by itself and stays in
+   the system tray.
+2. In PowerShell, download the model once (about 6.6 GB):
+   ```
+   ollama pull qwen3.5:9b
+   ```
+3. If you installed the app before this feature, update its packages
+   (adds `python-docx` for Word files):
+   ```
+   venv\Scripts\pip install -r requirements.txt
+   ```
 
 ### 5. Start the app
 
@@ -728,6 +774,9 @@ what each of these does on your own PC and recordings.
 | Whole sentences go missing in a session | Microphone settings (step 7): turn off noise suppression / audio enhancements, use an external microphone. As a last resort, `"fill_silence": true` in `app_settings.json` (experimental) helps with microphones that mute every gap. |
 | Every value lands in the current row, rows aren't found by serial, words don't appear in text columns | The sheet has no keyword settings. Open "Configure Keywords...": tick **ID column** for the serial number, **Text column** for word columns, and fill in **Expected values** (see "Filling in words"). |
 | Wrong serial letters (DR instead of TR) | Put the serial letters (`TR` or `TR-`) in the serial column's **Expected values**. |
+| "Ollama (the local LLM) is not running" | Install Ollama for Windows and start it (step 4b); it should show in the system tray. |
+| "The LLM … hasn't been downloaded yet" | Run `ollama pull qwen3.5:9b` once (step 4b). |
+| "Writing Word files needs the python-docx package" | Run `venv\Scripts\pip install -r requirements.txt` with the app closed. |
 | The window lags when dragged | Make it smaller (see "Known limitations"). |
 
 The log (middle of the window) says what was heard, what was written
@@ -817,7 +866,7 @@ site, as transcribed by six Whisper model sizes, mistakes included —
 through the app's actual parsing and row logic against a temporary
 workbook, and checks what ends up in each cell. It also runs every
 module's built-in checks. It needs no microphone, speech model or
-window and takes a few seconds; the last line reads "100 of 100 checks
+window and takes a few seconds; the last line reads "106 of 106 checks
 passed" (the count grows as checks are added) when all is well. A
 `[FAIL]` line shows what was expected and what happened instead.
 
@@ -843,6 +892,9 @@ splitter or the GUI — those still need a real recording.
 - `transcriber.py` — offline speech-to-text (faster-whisper, Japanese)
 - `session_recorder.py` — hands-free session: continuous listening,
   cutting entries at pauses as they come in, backup WAV
+- `minutes/` — witness-test minutes with a local LLM (Ollama), from
+  the LR-system minutes project: prompts, topic merging and the Word
+  layout unchanged, the pipeline made synchronous
 - `speaker_detector.py` — tells our side (Bluetooth earphone wearer)
   from the client; from the LR-system minutes project
 - `session_review.py` — the session transcript file and the review
@@ -1187,6 +1239,32 @@ LR-system（議事録システム）の話者判定です（`speaker_detector.py
 - プッシュ・トゥ・トークと「録音を読み込み」はイヤホンを使いません。これまで
   どおり動作します。
 
+### 立会試験の議事録
+
+BTイヤホンを使って録音したセッションの後、**「議事録を作成...」**（右下）で
+試験の議事録を Word ファイルとして作成できます。相手方との協議事項、双方の
+要望・回答、状態（合意済み／継続協議／保留）、合意した対応事項（担当・期限）を
+まとめます。LR-system（議事録システム）の方法を作者の許可を得て移植したもので
+（`minutes/`）、ローカルのLLMが話者付きの書き起こしを2段階で読み取ります。
+データがPCの外に出ることはありません。
+
+1. **「議事録を作成...」** を押し、セッションの書き起こし（シートの隣の
+   `voice_sessions\….transcript.jsonl`）を選びます。
+2. 見出しの情報を入力します：試験名、場所、日時（セッションの日付）、双方の
+   参加者（次回のために記憶されます）。
+3. **「議事録を作成」** を押します。30分の試験で数分かかり、状態表示に進み具合が
+   出ます。LLMが動いている間は音声認識モデルをグラフィックカードから外し
+   （8GBのカードには両方は載りません）、終わったら読み込み直すため、その間は
+   セッションとプッシュ・トゥ・トークは使えません。
+4. 議事録はシートの隣に `議事録_<セッション名>.docx` として保存され、開くか
+   どうかを尋ねられます。
+
+**Windows 版の Ollama** とモデルが必要です（セットアップの手順4bを参照）。
+イヤホンなしで録音したセッションも使えますが、誰が話したかがわからないため
+精度が下がります。LLMは話された内容をまとめるものなので、送付する前に議事録を
+必ず読んで確認してください。モデルなどのLLMの設定は、`app_settings.json` に
+`"minutes": {"model": "qwen3.5:9b"}` のように書いて変更できます。
+
 ### 録音全体の読み込み（リアルタイムのプッシュ・トゥ・トークだけでなく）
 
 現場を歩きながらスマートフォンやレコーダーで点検作業全体を録音し（多くの項目を
@@ -1304,6 +1382,24 @@ venv\Scripts\pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
 その後、「音声認識設定...」で **「NVIDIA グラフィックカード（GPU）があれば
 使用する」** にチェックを入れます。アプリは使用前にカード・ドライバー・
 ライブラリを確認し、足りないものがあればログに表示します。
+
+### 4b. 任意: ローカルLLMで議事録を作成する（Ollama）
+
+「議事録を作成...」（立会試験の議事録）を使う場合だけ必要です。8GB以上の
+NVIDIA のグラフィックカードが必要です。
+
+1. <https://ollama.com/download> から **Windows 版の Ollama** をインストール
+   します（通常のインストーラーで、Docker は不要です）。自動で起動し、
+   タスクトレイに常駐します。
+2. PowerShell で、モデルを1回だけダウンロードします（約6.6GB）：
+   ```
+   ollama pull qwen3.5:9b
+   ```
+3. この機能より前にアプリをインストールした場合は、パッケージを更新します
+   （Word ファイル用の `python-docx` が追加されます）：
+   ```
+   venv\Scripts\pip install -r requirements.txt
+   ```
 
 ### 5. アプリを起動する
 
@@ -1545,6 +1641,9 @@ venv\Scripts\python main.py
 | セッションで文がまるごと抜ける | マイクの設定（手順7）：ノイズ抑制・オーディオの機能強化をオフにし、外付けマイクを使ってください。最後の手段として、`app_settings.json` に `"fill_silence": true`（試験的）を追加すると、言葉の間を毎回無音にしてしまうマイクで効果があります。 |
 | すべての値が現在の行に入る、製造番号で行が見つからない、言葉が文字列の列に入らない | シートにキーワード設定がありません。「キーワード設定...」で、製造番号に **ID列**、言葉を入れる列に **文字列** のチェックを入れ、**想定される値** を入力してください（「数値だけでなく言葉も入力する」を参照）。 |
 | 製造番号の英字が違う（TR ではなく DR） | 製造番号の列の **想定される値** に英字（`TR` または `TR-`）を入力してください。 |
+| 「Ollama（ローカルのLLM）が起動していません」 | Windows 版の Ollama をインストールして起動してください（手順4b）。タスクトレイに表示されます。 |
+| 「LLM … がまだダウンロードされていません」 | `ollama pull qwen3.5:9b` を1回実行してください（手順4b）。 |
+| 「Word ファイルの作成には python-docx パッケージが必要です」 | アプリを閉じて `venv\Scripts\pip install -r requirements.txt` を実行してください。 |
 | ウィンドウを動かすと重い | ウィンドウを小さくしてください（「既知の制限事項」を参照）。 |
 
 ログ（ウィンドウ中央）には、何が聞き取られ、何が書き込まれ、何がなぜ書き込まれ
@@ -1630,7 +1729,7 @@ venv\Scripts\python tests\field_test.py
 行の処理に通し、一時的なワークブックの各セルに何が入るかを確認します。あわせて
 各モジュールに組み込まれたチェックも実行します。マイク、音声認識モデル、
 ウィンドウは不要で、数秒で終わります。すべて正常なら最後の行に
-「100 of 100 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
+「106 of 106 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
 値と実際に書き込まれた値が表示されます。
 
 音声認識そのもの、ノイズ除去、録音の分割、GUI は対象外です。これらは実際の
@@ -1653,6 +1752,7 @@ venv\Scripts\python tests\field_test.py
   スペクトルノイズ低減、正規化）
 - `transcriber.py` — オフラインの音声認識（faster-whisper、日本語）
 - `session_recorder.py` — ハンズフリーのセッション：連続した聞き取り、間での発話の区切り、バックアップ WAV
+- `minutes/` — ローカルLLM（Ollama）による立会試験の議事録作成（LR-system から移植。プロンプト・話題の名寄せ・Word の書式はそのまま、処理を同期化）
 - `speaker_detector.py` — 自社側（BTイヤホン装着者）と相手方の聞き分け（LR-system から移植）
 - `session_review.py` — セッションの書き起こしファイルと確認ウィンドウ
 - `tools/accuracy_test.py` — 自分の録音で、認識設定を読み上げ原稿と比べて評価するツール

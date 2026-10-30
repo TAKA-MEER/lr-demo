@@ -37,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 
 sys.dont_write_bytecode = True
@@ -1128,6 +1129,103 @@ def test_session():
         s.close()
 
 
+# --------------------------------------------- minutes (議事録) via Ollama
+
+def test_minutes():
+    print("--- minutes from a labelled session transcript ---")
+    import http.server
+    import minutes
+
+    calls = []
+
+    class FakeOllama(http.server.BaseHTTPRequestHandler):
+        """Stands in for Ollama: Stage 1 and Stage 2 answers as JSON."""
+        def log_message(self, *args):
+            pass
+
+        def _send(self, body):
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self._send({"models": [{"name": "qwen3.5:9b"}]})
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+            calls.append(payload)
+            if "prompt" not in payload:          # unload
+                self._send({})
+                return
+            stage2 = "trial_name" in json.dumps(payload.get("format", {}))
+            if stage2:
+                answer = {"trial_name": "油入変圧器 立会試験", "date": "2026年10月30日", "location": "試験場",
+                          "attendees": {"client": ["山田 隆"], "our_side": ["田中 誠"]},
+                          "discussions": [{"topic": "絶縁抵抗試験", "client_request": "1000MΩ以上か確認",
+                                           "our_response": "2100MΩで規格内", "status": "合意済み"}],
+                          "action_items": [{"content": "再検査の結果を送付", "owner": "our_side", "deadline": "後日"}]}
+            else:
+                answer = {"discussions": [{"topic": "絶縁抵抗試験", "client_request": "1000MΩ以上か確認",
+                                           "our_response": "2100MΩ", "status": "合意済み"}], "action_items": []}
+            self._send({"response": json.dumps(answer, ensure_ascii=False)})
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), FakeOllama)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}"
+
+    records = [
+        {"text": "絶縁抵抗は2100メガオームです。", "client": "",
+         "segments": [{"speaker": "our_side", "text": "絶縁抵抗は2100メガオームです。"}]},
+        {"text": "", "client": "絶縁抵抗は1000メガオーム以上あれば問題ありません。",
+         "segments": [{"speaker": "client", "text": "絶縁抵抗は1000メガオーム以上あれば問題ありません。"}]},
+    ]
+    check("the transcript goes to the LLM one utterance per line, with its speaker",
+          minutes.transcript_text(records),
+          "[our_side] 絶縁抵抗は2100メガオームです。\n[client] 絶縁抵抗は1000メガオーム以上あれば問題ありません。")
+
+    s = Session()
+    app = s.app
+    loads = []
+    real_settings = main.load_app_settings
+    try:
+        main.load_app_settings = lambda: {"minutes": {"url": url}}
+        app.transcriber = object()
+        app._load_model = lambda: loads.append(True)
+        app._set_status = lambda *a, **k: None
+        app.session = None
+        meta = {"trial_name": "油入変圧器 立会試験", "location": "試験場", "date": "2026年10月30日",
+                "attendees": {"client": ["山田 隆"], "our_side": ["田中 誠"]}}
+        transcript = os.path.join(s.tmpdir, "voice_sessions", "検査_20261030_144251.transcript.jsonl")
+        app._minutes_worker(transcript, records, meta)
+        out = os.path.join(s.tmpdir, "議事録_検査_20261030_144251.docx")
+        text = ""
+        if os.path.exists(out):
+            import docx
+            d = docx.Document(out)
+            text = "\n".join(c.text for table in d.tables for row in table.rows for c in row.cells)
+        prompts = [c for c in calls if "prompt" in c]
+        check("minutes: Stage 1 and Stage 2 asked of the LLM, with the speakers in the prompt",
+              (len(prompts), "[client] 絶縁抵抗は1000" in prompts[0]["prompt"] if prompts else False), (2, True))
+        check("minutes: a Word file next to the sheet, with the test's details and the topic",
+              (os.path.exists(out), "油入変圧器 立会試験" in text, "2100MΩで規格内" in text), (True, True, True))
+        check("minutes: the speech model was taken off the card and loaded again; the LLM unloaded after",
+              (app.transcriber, loads, any(c.get("keep_alive") == 0 for c in calls)), (None, [True], True))
+        check("minutes: logged where they were saved", "minutes_saved" in s.logs, True)
+
+        s.logs.clear()
+        main.load_app_settings = lambda: {"minutes": {"url": "http://127.0.0.1:9"}}
+        app._minutes_worker(transcript, records, meta)
+        check("Ollama not running: says so, and the speech model is not touched",
+              ("minutes_ollama_not_running" in s.logs, loads), (True, [True]))
+    finally:
+        main.load_app_settings = real_settings
+        server.shutdown()
+        s.close()
+
+
 # --------------------------------------------- the modules' own checks
 
 def test_module_self_checks():
@@ -1159,6 +1257,7 @@ if __name__ == "__main__":
     test_model_switch_failure()
     test_window_size()
     test_session()
+    test_minutes()
     test_module_self_checks()
     failed = _results.count(False)
     print()

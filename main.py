@@ -54,6 +54,8 @@ from audio_file_loader import load_audio_file, SUPPORTED_EXTENSIONS
 from audio_segmenter import segment_recording
 from session_recorder import ListeningSession, list_input_devices, resolve_input_device
 from speaker_detector import OUR_SIDE, SpeakerDetector, label_segments
+import minutes
+from minutes import OllamaClient, OllamaError
 from session_review import (
     ReviewWindow, TranscriptWriter, format_offset, load_transcript, transcript_path_for,
 )
@@ -453,6 +455,8 @@ class App:
         self.btn_session.pack(side="right")
         self.btn_review = ttk.Button(bottom, command=self._open_transcript)
         self.btn_review.pack(side="right", padx=(0, 8))
+        self.btn_minutes = ttk.Button(bottom, command=self._make_minutes)
+        self.btn_minutes.pack(side="right", padx=(0, 8))
 
     def _apply_ui_language(self):
         self.root.title(t("app_title"))
@@ -473,6 +477,7 @@ class App:
         self.btn_undo.config(text=t("undo_last"))
         self.btn_session.config(text=t("session_stop" if self.session else "session_start"))
         self.btn_review.config(text=t("review_open"))
+        self.btn_minutes.config(text=t("minutes_button"))
 
     def _on_language_change(self, event=None):
         lang = "ja" if self.lang_var.get() == "日本語" else "en"
@@ -678,7 +683,9 @@ class App:
             save_app_settings(app_settings)
 
             win.destroy()
-            if changed:
+            # While minutes are written the speech model is off the card on
+            # purpose; it is loaded with the new settings when they're done.
+            if changed and not getattr(self, "_minutes_busy", False):
                 self._set_status("model_loading")
                 threading.Thread(target=self._load_model, daemon=True).start()
             self._log(t("speech_settings_saved"))
@@ -1603,6 +1610,9 @@ class App:
             self.btn_session.config(state="disabled")  # until it has wound down
             self.session.stop(wait=False)
             return
+        if getattr(self, "_minutes_busy", False):
+            messagebox.showinfo(t("minutes_button"), t("minutes_busy"))
+            return
         if not self.excel:
             messagebox.showinfo(t("no_file_msgbox_title"), t("no_file_msgbox_body"))
             return
@@ -1879,6 +1889,172 @@ class App:
             self._log(t("review_nothing"))
             return
         ReviewWindow(self, self._session_records, self._session_wav)
+
+    # ---------------- minutes (議事録) ----------------
+
+    def _minutes_config(self):
+        """LR-system's LLM settings, with any "minutes" overrides from
+        app_settings.json (e.g. {"model": "qwen3.5:9b", "url": ...})."""
+        overrides = load_app_settings().get("minutes")
+        return dict(minutes.DEFAULT_CONFIG, **(overrides if isinstance(overrides, dict) else {}))
+
+    def _make_minutes(self):
+        """
+        「議事録を作成...」: minutes of a witness test from a saved session
+        transcript (who said what, as told apart by the Bluetooth earphone),
+        written by a local LLM through Ollama — LR-system's two-stage
+        method, ported. Asks for the transcript and the test's details,
+        then works in the background: the speech model is taken off the
+        graphics card first (both don't fit at once on an 8 GB card) and
+        put back afterwards.
+        """
+        if self.session is not None:
+            messagebox.showinfo(t("minutes_button"), t("minutes_not_during_session"))
+            return
+        if getattr(self, "_minutes_busy", False):
+            messagebox.showinfo(t("minutes_button"), t("minutes_busy"))
+            return
+        base = os.path.dirname(os.path.abspath(self.excel.filepath)) if self.excel else os.getcwd()
+        folder = os.path.join(base, "voice_sessions")
+        path = filedialog.askopenfilename(
+            title=t("minutes_choose_transcript"), initialdir=folder if os.path.isdir(folder) else base,
+            filetypes=[("Transcript", "*.transcript.jsonl"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            records, _wav = load_transcript(path)
+        except (OSError, UnicodeDecodeError) as e:
+            self._log(t("review_load_error", error=str(e)))
+            return
+        if not minutes.transcript_text(records).strip():
+            self._log(t("minutes_empty_transcript"))
+            return
+        if not minutes.has_speakers(records) and not messagebox.askyesno(
+                t("minutes_button"), t("minutes_no_speakers")):
+            return
+        self._minutes_details_dialog(path, records)
+
+    def _minutes_details_dialog(self, path, records):
+        """The test's details for the minutes' header — remembered for next
+        time (except the date, which is the session's)."""
+        saved = load_app_settings().get("minutes_details") or {}
+        started = None
+        try:
+            with open(path, encoding="utf-8") as f:
+                started = json.loads(f.readline()).get("started")
+        except (OSError, ValueError):
+            pass
+        day = datetime.date.fromisoformat(started[:10]) if started else datetime.date.today()
+
+        win = tk.Toplevel(self.root)
+        win.title(t("minutes_button"))
+        win.resizable(False, False)
+        ttk.Label(win, text=t("minutes_details_intro"), padding=(12, 10, 12, 4), justify="left",
+                  wraplength=int(640 * self.geom_scale)).pack(anchor="w")
+        fields = [("trial_name", t("minutes_trial_name"), saved.get("trial_name", "")),
+                  ("location", t("minutes_location"), saved.get("location", "")),
+                  ("date", t("minutes_date"), f"{day.year}年{day.month}月{day.day}日"),
+                  ("client", t("minutes_client_attendees"), saved.get("client", "")),
+                  ("our_side", t("minutes_our_attendees"), saved.get("our_side", ""))]
+        variables = {}
+        for key, label, value in fields:
+            row = ttk.Frame(win, padding=(12, 4))
+            row.pack(fill="x")
+            ttk.Label(row, text=label, width=14).pack(side="left")
+            variables[key] = tk.StringVar(value=value)
+            ttk.Entry(row, textvariable=variables[key], width=40).pack(side="left", fill="x", expand=True)
+        ttk.Label(win, text=t("minutes_attendees_hint"), foreground="#666666", padding=(12, 0)).pack(anchor="w")
+
+        def names(text):
+            return [n.strip() for n in re.split(r"[,、，]", text) if n.strip()]
+
+        def start():
+            values = {key: var.get().strip() for key, var in variables.items()}
+            settings = load_app_settings()
+            settings["minutes_details"] = {k: values[k] for k in ("trial_name", "location", "client", "our_side")}
+            save_app_settings(settings)
+            meta = {"trial_name": values["trial_name"], "location": values["location"], "date": values["date"],
+                    "attendees": {"client": names(values["client"]), "our_side": names(values["our_side"])}}
+            win.destroy()
+            self._minutes_busy = True
+            threading.Thread(target=self._minutes_worker, args=(path, records, meta), daemon=True).start()
+
+        buttons = ttk.Frame(win, padding=12)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text=t("cancel"), command=win.destroy).pack(side="right")
+        ttk.Button(buttons, text=t("minutes_start"), command=start, style="Accent.TButton").pack(
+            side="right", padx=(0, 8))
+
+    def _minutes_worker(self, path, records, meta):
+        cfg = self._minutes_config()
+        client = OllamaClient(cfg.get("url") or minutes.DEFAULT_URL)
+        result = None
+        freed = False
+        try:
+            if not client.is_ready():
+                self._log(t("minutes_ollama_not_running"))
+                return
+            if not client.has_model(cfg["model"]):
+                self._log(t("minutes_model_missing", model=cfg["model"]))
+                return
+            try:
+                from minutes.formatter import generate_docx
+            except ImportError:
+                self._log(t("minutes_docx_missing", command=f'"{sys.executable}" -m pip install python-docx==1.1.2'))
+                return
+            # Graphics memory: the speech model off first; back afterwards.
+            had_model = self.transcriber is not None
+            self.transcriber = None
+            freed = True
+            import gc
+            gc.collect()
+            if had_model:
+                self._log(t("minutes_speech_model_freed"))
+            started = time.perf_counter()
+            self._log(t("minutes_started", model=cfg["model"]))
+
+            def progress(stage, done, total):
+                if stage == "stage1":
+                    self._set_status("minutes_stage1", done=done + 1, total=total)
+                else:
+                    self._set_status("minutes_stage2")
+
+            try:
+                result, info = minutes.build_minutes(minutes.transcript_text(records), meta, cfg, client, progress)
+                out_dir = os.path.dirname(os.path.abspath(self.excel.filepath)) if self.excel else \
+                    os.path.dirname(os.path.dirname(os.path.abspath(path)))
+                stem = os.path.basename(path).replace(".transcript.jsonl", "")
+                out_path = os.path.join(out_dir, f"議事録_{stem}.docx")
+                generate_docx(result, out_path)
+            except (OllamaError, OSError) as e:
+                self._log(t("minutes_failed", error=str(e)))
+                result = None
+                return
+            self._log(t("minutes_saved", path=out_path, topics=len(result.get("discussions") or []),
+                        actions=len(result.get("action_items") or []),
+                        seconds=f"{time.perf_counter() - started:.0f}"))
+            if not info.get("stage2_parse_ok", True):
+                self._log(t("minutes_fallback_used"))
+            self.event_queue.put(("minutes_done", out_path))
+        finally:
+            if freed:
+                try:
+                    client.unload_model(cfg["model"])
+                except Exception:
+                    pass
+                self._set_status("model_loading")
+                self._load_model()
+            else:
+                self._set_status("idle")
+            self._minutes_busy = False
+
+    def _minutes_done(self, out_path):
+        if messagebox.askyesno(t("minutes_button"), t("minutes_open_now", path=os.path.basename(out_path))):
+            try:
+                os.startfile(out_path)   # Windows: opens it in Word
+            except (AttributeError, OSError) as e:
+                self._log(t("minutes_open_failed", error=str(e)))
 
     def _open_transcript(self):
         """"Review transcript...": a saved session, to review or apply again
@@ -2359,6 +2535,8 @@ class App:
                         "transcribing": "#0067c0",
                         "importing_loading": "#0067c0",
                         "importing_progress": "#0067c0",
+                        "minutes_stage1": "#0067c0",
+                        "minutes_stage2": "#0067c0",
                         "model_loading": "#9a6a00",
                         "idle": "#107c10",
                     }
@@ -2395,6 +2573,8 @@ class App:
                     self._session_ended(payload)
                 elif kind == "session_review":
                     self._open_review()
+                elif kind == "minutes_done":
+                    self._minutes_done(payload)
                 elif kind == "command":
                     if payload == "next_row":
                         self._next_row()
