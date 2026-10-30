@@ -50,11 +50,17 @@ class TranscriptWriter:
             }, ensure_ascii=False) + "\n")
 
     def add(self, record):
+        entry = {"type": "entry", "start": round(record["start"], 2),
+                 "end": round(record["end"], 2), "text": record["text"]}
+        # With the Bluetooth earphone: "text" is our side's speech only (what
+        # can fill the sheet); the client's words and every sentence with
+        # its speaker are kept as well, for the minutes.
+        if "client" in record:
+            entry["client"] = record["client"]
+        if "segments" in record:
+            entry["segments"] = record["segments"]
         with open(self.path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({
-                "type": "entry", "start": round(record["start"], 2),
-                "end": round(record["end"], 2), "text": record["text"],
-            }, ensure_ascii=False) + "\n")
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 def load_transcript(path):
@@ -74,8 +80,13 @@ def load_transcript(path):
                 candidate = os.path.join(os.path.dirname(os.path.abspath(path)), item["wav"])
                 wav_path = candidate if os.path.exists(candidate) else None
             elif item.get("type") == "entry" and isinstance(item.get("text"), str):
-                records.append({"start": float(item.get("start", 0)), "end": float(item.get("end", 0)),
-                                "text": item["text"]})
+                record = {"start": float(item.get("start", 0)), "end": float(item.get("end", 0)),
+                          "text": item["text"]}
+                if isinstance(item.get("client"), str):
+                    record["client"] = item["client"]
+                if isinstance(item.get("segments"), list):
+                    record["segments"] = item["segments"]
+                records.append(record)
     return records, wav_path
 
 
@@ -106,7 +117,8 @@ class ReviewWindow:
         self.app = app
         self.wav_path = wav_path if wav_path and os.path.exists(wav_path) else None
         self.items = [dict(text=r["text"], start=r["start"], end=r["end"], edited=None,
-                           checked=bool(r["text"].strip()), applied=False, notes=[], preview="")
+                           checked=bool(r["text"].strip()), applied=False, notes=[], preview="",
+                           client=r.get("client", ""))
                       for r in records]
 
         self.win = win = tk.Toplevel(app.root)
@@ -138,6 +150,7 @@ class ReviewWindow:
                              anchor="center" if col in ("use", "time") else "w")
         self.tree.tag_configure("warn", background="#fff4ce")
         self.tree.tag_configure("applied", foreground="#8a8a8a")
+        self.tree.tag_configure("client", foreground="#8a8a8a")
         self.tree.pack(side="left", fill="both", expand=True)
         scrollbar = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
         scrollbar.pack(side="right", fill="y")
@@ -187,6 +200,9 @@ class ReviewWindow:
         else:
             use = "☑" if item["checked"] else "☐"
         heard = ("✎ " if item["edited"] is not None else "") + self.text_of(index)
+        if not heard and item["client"]:
+            # Only the client spoke: shown, but nothing of it is written.
+            heard = t("review_client_only", text=item["client"])
         result = ("⚠ " if item["notes"] else "") + (item["preview"] or t("preview_nothing"))
         return (use, format_offset(item["start"]), heard, result)
 
@@ -194,6 +210,8 @@ class ReviewWindow:
         item = self.items[index]
         if item["applied"]:
             return ("applied",)
+        if not self.text_of(index) and item["client"]:
+            return ("client",)
         return ("warn",) if item["notes"] or not item["preview"] else ()
 
     def _refresh(self, index):
@@ -212,6 +230,8 @@ class ReviewWindow:
         item = self.items[index]
         lines = [t("review_detail_heard", text=self.text_of(index)),
                  t("review_detail_result", preview=item["preview"] or t("preview_nothing"))]
+        if item["client"]:
+            lines.append(t("review_detail_client", text=item["client"]))
         if item["edited"] is not None:
             lines.append(t("review_original", text=item["text"]))
         if item["notes"]:

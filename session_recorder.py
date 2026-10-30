@@ -174,6 +174,38 @@ def silero_speech_prob():
     return prob
 
 
+def list_input_devices():
+    """Names of the PC's microphones (input devices of the default sound
+    system, the one Windows' own settings use), for choosing one."""
+    import sounddevice as sd
+    try:
+        hostapi = sd.default.hostapi
+        names = []
+        for device in sd.query_devices():
+            if device["max_input_channels"] > 0 and device["hostapi"] == hostapi \
+                    and device["name"] not in names:
+                names.append(device["name"])
+        return names
+    except Exception:
+        return []
+
+
+def resolve_input_device(name):
+    """The device number of the microphone called `name` (as listed by
+    list_input_devices), or None if it isn't connected now."""
+    if not name:
+        return None
+    import sounddevice as sd
+    try:
+        hostapi = sd.default.hostapi
+        for index, device in enumerate(sd.query_devices()):
+            if device["max_input_channels"] > 0 and device["hostapi"] == hostapi and device["name"] == name:
+                return index
+    except Exception:
+        pass
+    return None
+
+
 class ListeningSession:
     """
     One hands-free session. start() opens the microphone; every finished
@@ -181,10 +213,18 @@ class ListeningSession:
     thread (start_seconds: where it begins in the session); stop()
     (or reaching max_seconds) ends it. on_stopped(reason) is called once
     at the end with "stopped" or "time_limit".
+
+    device: the microphone (device number; None = Windows' default).
+    bt_device / on_bt_audio: a second microphone — the Bluetooth earphone
+    worn by our side's inspector — recorded at the same time, only to
+    tell who is speaking. Its sound is passed to on_bt_audio(samples,
+    start_seconds) as it arrives, on the same clock as the entries
+    (seconds into the session), and kept in bt_wav_path if given.
     """
 
     def __init__(self, on_entry, on_stopped=None, wav_path=None, max_seconds=30 * 60,
-                 speech_prob=None, input_stream=None):
+                 speech_prob=None, input_stream=None, device=None,
+                 bt_device=None, on_bt_audio=None, bt_wav_path=None, bt_input_stream=None):
         self.on_entry = on_entry
         self.on_stopped = on_stopped
         self.wav_path = wav_path
@@ -192,6 +232,20 @@ class ListeningSession:
         self.entries = 0
         self._speech_prob = speech_prob
         self._input_stream = input_stream   # for tests: replaces sounddevice.InputStream
+        self._device = device
+        self._bt_device = bt_device
+        self._on_bt_audio = on_bt_audio
+        self.bt_wav_path = bt_wav_path if on_bt_audio else None
+        self._bt_input_stream = bt_input_stream
+        self._bt_stream = None
+        self._bt_blocks = queue.Queue()
+        self._bt_thread = None
+        self._bt_wav = None
+        # When each stream's first block arrived, minus its length: the
+        # moment its recording began (time.monotonic()). The difference
+        # puts the earphone's sound on the session's clock.
+        self._main_origin = None
+        self._bt_origin = None
         self._blocks = queue.Queue()
         self._stop = threading.Event()
         self._started_at = None
@@ -214,6 +268,8 @@ class ListeningSession:
             self._wav.setframerate(SAMPLE_RATE)
 
         def callback(indata, frames, time_info, status):
+            if self._main_origin is None:
+                self._main_origin = time.monotonic() - frames / SAMPLE_RATE
             self._blocks.put(indata[:, 0].copy())
 
         if self._input_stream is None:
@@ -221,17 +277,93 @@ class ListeningSession:
             make_stream = sd.InputStream
         else:
             make_stream = self._input_stream
+        extra = {} if self._device is None else {"device": self._device}
         try:
             self._stream = make_stream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
-                                       blocksize=FRAME, callback=callback)
+                                       blocksize=FRAME, callback=callback, **extra)
             self._stream.start()
         except Exception:
             if self._wav:
                 self._wav.close()
             raise
+        if self._on_bt_audio is not None:
+            try:
+                self._start_bt()
+            except Exception:
+                self._stream.stop()
+                self._stream.close()
+                if self._wav:
+                    self._wav.close()
+                raise
         self._started_at = time.time()
         self._thread = threading.Thread(target=self._run, args=(splitter,), daemon=True)
         self._thread.start()
+
+    def _start_bt(self):
+        if self.bt_wav_path:
+            self._bt_wav = wave.open(self.bt_wav_path, "wb")
+            self._bt_wav.setnchannels(1)
+            self._bt_wav.setsampwidth(2)
+            self._bt_wav.setframerate(SAMPLE_RATE)
+
+        def callback(indata, frames, time_info, status):
+            if self._bt_origin is None:
+                self._bt_origin = time.monotonic() - frames / SAMPLE_RATE
+            self._bt_blocks.put(indata[:, 0].copy())
+
+        if self._bt_input_stream is None:
+            import sounddevice as sd
+            make_stream = sd.InputStream
+        else:
+            make_stream = self._bt_input_stream
+        extra = {} if self._bt_device is None else {"device": self._bt_device}
+        try:
+            self._bt_stream = make_stream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                                          blocksize=FRAME, callback=callback, **extra)
+            self._bt_stream.start()
+        except Exception:
+            if self._bt_wav:
+                self._bt_wav.close()
+            raise
+        self._bt_thread = threading.Thread(target=self._run_bt, daemon=True)
+        self._bt_thread.start()
+
+    def _run_bt(self):
+        """Passes the earphone's sound on, with its time in the session."""
+        received = 0   # samples
+        offset = None  # when the earphone's recording began, in session time
+        try:
+            while True:
+                try:
+                    block = self._bt_blocks.get(timeout=0.2)
+                except queue.Empty:
+                    if self._stop.is_set():
+                        break
+                    continue
+                if self._bt_wav:
+                    pcm = (np.clip(block, -1.0, 1.0) * 32767).astype("<i2")
+                    self._bt_wav.writeframes(pcm.tobytes())
+                if offset is None:
+                    # Both streams start within a moment of each other;
+                    # wait for the main one's first block to know exactly.
+                    deadline = time.monotonic() + 2.0
+                    while self._main_origin is None and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    offset = (self._bt_origin - self._main_origin) if self._main_origin is not None else 0.0
+                start = offset + received / SAMPLE_RATE
+                received += len(block)
+                try:
+                    self._on_bt_audio(block, start)
+                except Exception:
+                    pass
+        finally:
+            try:
+                self._bt_stream.stop()
+                self._bt_stream.close()
+            except Exception:
+                pass
+            if self._bt_wav:
+                self._bt_wav.close()
 
     def stop(self, wait=True):
         self._stop.set()
@@ -270,6 +402,9 @@ class ListeningSession:
                     self._stream.close()
             except Exception:
                 pass
+            if self._bt_thread is not None:
+                self._stop.set()
+                self._bt_thread.join(timeout=5)
             entry = splitter.flush()
             if entry is not None:
                 self._hand_over(entry, splitter.last_start)
@@ -376,6 +511,29 @@ if __name__ == "__main__":
         check("session: entries handed over as they finish, stopped cleanly",
               (got, ended, session.entries), ([2.4, 1.4], ["stopped"], 2))
         check("session: the backup WAV holds the whole session (200 frames of 32 ms)", wav_seconds, 6.4)
+
+        # With the Bluetooth earphone as a second microphone: its sound is
+        # passed on with session times, and kept in its own WAV.
+        bt_got = []
+        class FakeBtStream(FakeStream):
+            def start(self):
+                def play():
+                    for f in frames([(8.0, 1)]):
+                        self.callback(f.reshape(-1, 1) * 0.5, FRAME, None, None)
+                threading.Thread(target=play).start()
+        bt_wav = os.path.join(tmp, "session_bt.wav")
+        session = ListeningSession(lambda a, start: None, None, wav_path=None, speech_prob=fake_prob,
+                                   input_stream=FakeStream, on_bt_audio=lambda b, start: bt_got.append(start),
+                                   bt_wav_path=bt_wav, bt_input_stream=FakeBtStream)
+        session.start()
+        time.sleep(1.0)
+        session.stop()
+        steps = [round(b - a, 3) for a, b in zip(bt_got, bt_got[1:])]
+        with wave.open(bt_wav, "rb") as w:
+            bt_seconds = round(w.getnframes() / w.getframerate(), 1)
+        check("earphone: every block passed on, 32 ms apart on the session clock, starting near 0",
+              (len(bt_got), set(steps) == {0.032}, abs(bt_got[0]) < 0.5), (250, True, True))
+        check("earphone: its own WAV holds all of it", bt_seconds, 8.0)
 
         got, ended = [], []
         session = ListeningSession(lambda a, start: got.append(a), ended.append, max_seconds=3,

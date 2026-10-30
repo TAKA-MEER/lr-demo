@@ -299,6 +299,44 @@ something, low when no keyword was heard; `"session_beeps": false` in
 writes immediately; the hotkey is ignored while a session is running.
 "Import Recording" is unchanged too and also writes immediately.
 
+### Telling our side from the client (Bluetooth earphone)
+
+At a witness test the client talks too, and none of that should end up
+in the sheet. If our side's inspector wears a **Bluetooth earphone with
+a microphone**, a session can tell who is speaking:
+
+1. Connect the earphone as a headset (it must appear under Windows
+   Settings → Sound → **Input**).
+2. In **"Speech Settings..."** choose it as **"Bluetooth earphone"**,
+   and choose the PC's own (or an external) microphone as
+   **"Microphone"** — not the earphone.
+3. Start a session as usual. The log says speakers are being told
+   apart.
+
+The main microphone hears everyone and is what gets transcribed. The
+earphone's microphone, right at its wearer's mouth, is only used to
+decide who spoke each sentence: when it is much louder than its usual
+background, the wearer was speaking (**our side**); otherwise it was the
+**client**. The threshold adjusts itself to the voice, the earphone and
+the room — there is nothing to tune. This is the speaker detection of
+the LR-system minutes project (`speaker_detector.py`, ported with its
+author's permission).
+
+- Only **our side's** sentences can fill the sheet. The client's are
+  logged as `(client)` and shown greyed out and unticked in the review
+  window; nothing of them is written.
+- The transcript keeps every sentence with its speaker, and the
+  earphone's sound is kept next to the session's recording
+  (`…_bt.wav`), so the session can be used for minutes later.
+- **Everyone on our side who reads out values must wear an earphone** —
+  anyone else counts as the client. Likewise, a judgement the *client*
+  says (「変圧比試験は合格とします」) is not entered.
+- 30 seconds in, the log warns if the earphone hears nothing louder than
+  background noise (not connected as a headset, muted, or its wearer
+  hasn't spoken yet).
+- Push-to-talk and "Import Recording" don't use the earphone; they work
+  as before.
+
 ### Importing a full recording (not just live push-to-talk)
 
 If you'd rather record a whole inspection session on a phone or recorder
@@ -465,7 +503,10 @@ had and the log says why.
   (Windows 10: Privacy) → Microphone → turn on "Let desktop apps access
   your microphone".
 - The app records from **Windows' default recording device** —
-  choose your microphone under Settings → System → Sound → Input.
+  choose your microphone under Settings → System → Sound → Input, or
+  pick it in the app's **"Speech Settings..." → "Microphone"**. For a
+  witness test with a Bluetooth earphone, see "Telling our side from the
+  client".
 - In that microphone's properties (same page), set the **input volume to
   about 80%** and turn **off** "Audio enhancements" / "Voice clarity" / noise suppression
   (also in Realtek, NVIDIA Broadcast and similar tools, if installed).
@@ -763,7 +804,7 @@ site, as transcribed by six Whisper model sizes, mistakes included —
 through the app's actual parsing and row logic against a temporary
 workbook, and checks what ends up in each cell. It also runs every
 module's built-in checks. It needs no microphone, speech model or
-window and takes a few seconds; the last line reads "93 of 93 checks
+window and takes a few seconds; the last line reads "99 of 99 checks
 passed" (the count grows as checks are added) when all is well. A
 `[FAIL]` line shows what was expected and what happened instead.
 
@@ -789,6 +830,8 @@ splitter or the GUI — those still need a real recording.
 - `transcriber.py` — offline speech-to-text (faster-whisper, Japanese)
 - `session_recorder.py` — hands-free session: continuous listening,
   cutting entries at pauses as they come in, backup WAV
+- `speaker_detector.py` — tells our side (Bluetooth earphone wearer)
+  from the client; from the LR-system minutes project
 - `session_review.py` — the session transcript file and the review
   window
 - `tools/accuracy_test.py` — compares recognition settings on your own
@@ -1086,6 +1129,40 @@ DR90525 と聞き取られた場合、それ以降もすべて DR と聞き取�
 オフ）。プッシュ・トゥ・トークは従来どおりで、すぐに書き込みます。セッション中は
 ホットキーが無視されます。「録音を読み込み」も従来どおり、すぐに書き込みます。
 
+### 自社側と相手方を聞き分ける（BTイヤホン）
+
+立会試験では相手方も話しますが、その発言はシートに入れるべきではありません。
+自社側の試験員が **マイク付きのBTイヤホン** を付けていれば、セッションで話者を
+聞き分けられます：
+
+1. イヤホンをヘッドセットとして接続します（Windows の設定 → サウンド →
+   **「入力」** に表示される必要があります）。
+2. **「音声認識設定...」** で、**「BTイヤホン」** にそのイヤホンを、**「マイク」**
+   にPC内蔵（または外付け）のマイクを選びます（イヤホンではなく）。
+3. いつもどおりセッションを開始します。話者を聞き分けていることがログに表示
+   されます。
+
+文字起こしするのは、全員の声が入るメインのマイクです。イヤホンのマイクは装着者の
+口元にあるため、各文を誰が話したかの判定だけに使います：いつもの周囲の音より
+ずっと大きければ装着者が話している（**自社側**）、そうでなければ **相手方** です。
+閾値は声・イヤホン・部屋に合わせて自動で決まるため、調整は不要です。これは
+LR-system（議事録システム）の話者判定です（`speaker_detector.py`。作者の許可を
+得て移植）。
+
+- シートに入力できるのは **自社側** の文だけです。相手方の文はログに
+  「（相手方）」として表示され、確認ウィンドウでは灰色・チェックなしで表示
+  されます。書き込まれることはありません。
+- 書き起こしファイルには全ての文が話者付きで残り、イヤホンの音声もセッションの
+  録音の隣（`…_bt.wav`）に保存されるため、後で議事録にも使えます。
+- **値を読み上げる自社側の人は全員イヤホンを付けてください** — 付けていない人は
+  相手方として扱われます。同様に、*相手方* が言った判定（「変圧比試験は合格と
+  します」）は入力されません。
+- セッション開始から30秒の時点で、イヤホンに周囲の雑音より大きな音が入って
+  いなければログで知らせます（ヘッドセットとして接続されていない、ミュート、
+  または装着者がまだ話していない）。
+- プッシュ・トゥ・トークと「録音を読み込み」はイヤホンを使いません。これまで
+  どおり動作します。
+
 ### 録音全体の読み込み（リアルタイムのプッシュ・トゥ・トークだけでなく）
 
 現場を歩きながらスマートフォンやレコーダーで点検作業全体を録音し（多くの項目を
@@ -1246,7 +1323,9 @@ venv\Scripts\python main.py
   （Windows 10 では「プライバシー」）→ マイク →「デスクトップ アプリがマイクに
   アクセスできるようにする」をオン。
 - アプリは **Windows の既定の録音デバイス** から録音します — 設定 → システム →
-  サウンド →「入力」で使うマイクを選んでください。
+  サウンド →「入力」で使うマイクを選ぶか、アプリの **「音声認識設定...」→「マイク」**
+  で選んでください。BTイヤホンを使う立会試験については「自社側と相手方を聞き分ける」
+  を参照してください。
 - そのマイクのプロパティ（同じ画面）で、**入力音量を80%前後** にし、
   「オーディオの機能強化」「音声の明瞭化（Voice clarity）」・ノイズ抑制を
   **オフ** にします（Realtek、NVIDIA Broadcast などのツールが入っている場合は
@@ -1527,7 +1606,7 @@ venv\Scripts\python tests\field_test.py
 行の処理に通し、一時的なワークブックの各セルに何が入るかを確認します。あわせて
 各モジュールに組み込まれたチェックも実行します。マイク、音声認識モデル、
 ウィンドウは不要で、数秒で終わります。すべて正常なら最後の行に
-「93 of 93 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
+「99 of 99 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
 値と実際に書き込まれた値が表示されます。
 
 音声認識そのもの、ノイズ除去、録音の分割、GUI は対象外です。これらは実際の
@@ -1550,6 +1629,7 @@ venv\Scripts\python tests\field_test.py
   スペクトルノイズ低減、正規化）
 - `transcriber.py` — オフラインの音声認識（faster-whisper、日本語）
 - `session_recorder.py` — ハンズフリーのセッション：連続した聞き取り、間での発話の区切り、バックアップ WAV
+- `speaker_detector.py` — 自社側（BTイヤホン装着者）と相手方の聞き分け（LR-system から移植）
 - `session_review.py` — セッションの書き起こしファイルと確認ウィンドウ
 - `tools/accuracy_test.py` — 自分の録音で、認識設定を読み上げ原稿と比べて評価するツール
 - `tools/window_drag_test.py` — ウィンドウのドラッグが重くなる原因を切り分ける診断ツール

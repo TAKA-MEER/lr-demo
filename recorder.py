@@ -15,15 +15,19 @@ SAMPLE_RATE = 16000
 
 
 class PushToTalkRecorder:
-    def __init__(self, hotkey="`", on_recording_start=None, on_recording_stop=None):
+    def __init__(self, hotkey="`", on_recording_start=None, on_recording_stop=None, device=None):
         """
         hotkey: key name as understood by the `keyboard` library, e.g.
                 "`", "f9", "space", "right ctrl"
         on_recording_start: callback() called when recording begins
         on_recording_stop: callback(audio_float32_numpy_array) called when
                             recording ends
+        device: the microphone's device number (None = Windows' default),
+                or a function returning it — called at each press, since
+                device numbers change when a Bluetooth earphone connects
         """
         self.hotkey = hotkey
+        self.device = device
         self.on_recording_start = on_recording_start
         self.on_recording_stop = on_recording_stop
 
@@ -63,6 +67,7 @@ class PushToTalkRecorder:
             channels=1,
             dtype="float32",
             callback=callback,
+            device=self.device() if callable(self.device) else self.device,
         )
         self._stream.start()
 

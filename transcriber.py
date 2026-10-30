@@ -154,6 +154,12 @@ class Transcriber:
         self.gpu_problem = ("gpu_failed", str(last_error))
 
     def transcribe(self, audio_float32, sample_rate=16000, vocabulary_hint=None, style_hint=None):
+        """The text of `audio_float32` — see transcribe_segments for the
+        arguments. Returns the transcribed text as a string."""
+        segments = self.transcribe_segments(audio_float32, sample_rate, vocabulary_hint, style_hint)
+        return "".join(text for _start, _end, text in segments).strip()
+
+    def transcribe_segments(self, audio_float32, sample_rate=16000, vocabulary_hint=None, style_hint=None):
         """
         audio_float32: 1D numpy array, mono, float32, values in [-1, 1]
         vocabulary_hint: optional list of words/phrases Whisper should be
@@ -171,7 +177,9 @@ class Transcriber:
                           recording that combination was the best of ten
                           tried (8/8 fields, against 6/8 with the word
                           list alone — tools/accuracy_test.py).
-        Returns the transcribed text as a string.
+        Returns Whisper's sentences as [(start, end, text)], times in
+        seconds from the start of the audio (used to tell who said each
+        one — speaker_detector.py).
         """
         if self.fill_silence:
             audio_float32 = fill_digital_silence(audio_float32, sample_rate)
@@ -207,7 +215,7 @@ class Transcriber:
                     segments, _info = self.model.transcribe(audio_float32, **kwargs)
             else:
                 segments, _info = self.model.transcribe(audio_float32, **kwargs)
-            return "".join(seg.text.strip() for seg in segments).strip()
+            return [(seg.start, seg.end, seg.text.strip()) for seg in segments if seg.text.strip()]
 
         try:
             return _run(use_prompt=True)

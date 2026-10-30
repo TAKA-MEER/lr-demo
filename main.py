@@ -52,7 +52,8 @@ except ImportError:
     SV_TTK_AVAILABLE = False
 from audio_file_loader import load_audio_file, SUPPORTED_EXTENSIONS
 from audio_segmenter import segment_recording
-from session_recorder import ListeningSession
+from session_recorder import ListeningSession, list_input_devices, resolve_input_device
+from speaker_detector import OUR_SIDE, SpeakerDetector, label_segments
 from session_review import (
     ReviewWindow, TranscriptWriter, format_offset, load_transcript, transcript_path_for,
 )
@@ -215,6 +216,14 @@ class App:
         except (TypeError, ValueError):
             self.session_minutes = 30
         self.session_beeps = settings.get("session_beeps", True) is not False
+        # Microphones, by name ("" = Windows' default / none). The second
+        # one is the Bluetooth earphone our side's inspector wears: with
+        # it, a session tells who is speaking and only our side's speech
+        # fills the sheet (speaker_detector.py).
+        self.main_mic = settings.get("main_mic") or ""
+        self.bt_mic = settings.get("bt_mic") or ""
+        self._session_detector = None
+        self._bt_level_checked = False
         self.session = None
         self._session_entries = None
         self._session_busy = False
@@ -586,7 +595,7 @@ class App:
     def _open_speech_settings(self):
         win = tk.Toplevel(self.root)
         win.title(t("speech_settings"))
-        win.geometry(f"{int(420 * self.geom_scale)}x{int(350 * self.geom_scale)}")
+        win.geometry(f"{int(560 * self.geom_scale)}x{int(500 * self.geom_scale)}")
         win.resizable(False, False)
 
         ttk.Label(win, text=t("speech_settings_instructions"), padding=10, justify="left", wraplength=int(390 * self.geom_scale)).pack(anchor="w")
@@ -611,6 +620,25 @@ class App:
         gpu_var = tk.IntVar(value=1 if self.speech_settings.get("use_gpu") else 0)
         ttk.Checkbutton(win, text=t("use_gpu_label"), variable=gpu_var).pack(anchor="w", padx=10, pady=(5, 0))
 
+        # Microphones: the one everyone is heard on, and optionally the
+        # Bluetooth earphone our side's inspector wears.
+        devices = list_input_devices()
+        default_label, none_label = t("mic_default"), t("mic_none")
+        row_mic = ttk.Frame(win, padding=(10, 10, 10, 0))
+        row_mic.pack(fill="x")
+        ttk.Label(row_mic, text=t("main_mic_label"), width=18).pack(side="left")
+        main_mic_var = tk.StringVar(value=self.main_mic or default_label)
+        ttk.Combobox(row_mic, textvariable=main_mic_var, values=[default_label] + devices,
+                     width=34, state="readonly").pack(side="left", fill="x", expand=True)
+        row_bt = ttk.Frame(win, padding=(10, 6, 10, 0))
+        row_bt.pack(fill="x")
+        ttk.Label(row_bt, text=t("bt_mic_label"), width=18).pack(side="left")
+        bt_mic_var = tk.StringVar(value=self.bt_mic or none_label)
+        ttk.Combobox(row_bt, textvariable=bt_mic_var, values=[none_label] + devices,
+                     width=34, state="readonly").pack(side="left", fill="x", expand=True)
+        ttk.Label(win, text=t("bt_mic_hint"), foreground="#666666", justify="left",
+                  wraplength=int(520 * self.geom_scale)).pack(anchor="w", padx=10, pady=(4, 0))
+
         row_session = ttk.Frame(win, padding=(10, 8, 10, 0))
         row_session.pack(fill="x")
         ttk.Label(row_session, text=t("session_minutes_label")).pack(side="left")
@@ -631,10 +659,14 @@ class App:
             }
             changed = new_settings != self.speech_settings
             self.speech_settings = new_settings
+            self.main_mic = "" if main_mic_var.get() == default_label else main_mic_var.get()
+            self.bt_mic = "" if bt_mic_var.get() == none_label else bt_mic_var.get()
 
             app_settings = load_app_settings()
             app_settings.update(new_settings)
             app_settings["session_minutes"] = self.session_minutes
+            app_settings["main_mic"] = self.main_mic
+            app_settings["bt_mic"] = self.bt_mic
             save_app_settings(app_settings)
 
             win.destroy()
@@ -943,11 +975,22 @@ class App:
             hotkey=self.hotkey,
             on_recording_start=self._on_ptt_start,
             on_recording_stop=self._on_audio_ready,
+            device=self._main_mic_device,
         )
         try:
             self.recorder.start_listening()
         except Exception as e:
             self._log(t("hotkey_listener_error", error=str(e)))
+
+    def _main_mic_device(self):
+        """The chosen microphone's device number, or None for Windows'
+        default (also when the chosen one isn't connected)."""
+        if not self.main_mic:
+            return None
+        device = resolve_input_device(self.main_mic)
+        if device is None:
+            self._log(t("mic_not_found", name=self.main_mic))
+        return device
 
     def _on_ptt_start(self):
         if self.session is None:
@@ -1560,17 +1603,33 @@ class App:
             return
 
         entries = queue.Queue()
+        wav_path = self._session_wav_path()
+        # With the Bluetooth earphone: who is speaking (our side / client).
+        detector, bt_device = None, None
+        if self.bt_mic:
+            bt_device = resolve_input_device(self.bt_mic)
+            if bt_device is None:
+                self._log(t("bt_mic_not_found", name=self.bt_mic))
+            else:
+                detector = SpeakerDetector()
         session = ListeningSession(
             on_entry=lambda audio, start: entries.put((audio, start)),
             on_stopped=lambda reason: self.event_queue.put(("session_ended", reason)),
-            wav_path=self._session_wav_path(),
+            wav_path=wav_path,
             max_seconds=self.session_minutes * 60,
+            device=self._main_mic_device(),
+            bt_device=bt_device,
+            on_bt_audio=detector.add_audio if detector else None,
+            bt_wav_path=(os.path.splitext(wav_path)[0] + "_bt.wav") if (wav_path and detector) else None,
         )
         try:
             session.start()
         except Exception as e:
             self._log(t("session_mic_error", error=str(e)))
             return
+        self._session_detector = detector
+        self._bt_level_checked = False
+        self._speaker_counts = {"our_side": 0, "client": 0}
         self.session = session
         self._session_entries = entries
         self._session_records = []
@@ -1586,6 +1645,8 @@ class App:
         threading.Thread(target=self._session_worker, args=(entries,), daemon=True).start()
         self.btn_session.config(text=t("session_stop"))
         self._log(t("session_started", minutes=self.session_minutes, path=session.wav_path or "-"))
+        if detector:
+            self._log(t("session_speakers_on", name=self.bt_mic))
         self._tick_session()
 
     def _session_wav_path(self):
@@ -1606,9 +1667,23 @@ class App:
         if self.session is None:
             return
         elapsed = int(self.session.elapsed)
+        if self._session_detector and not self._bt_level_checked and elapsed >= 30:
+            self._bt_level_checked = True
+            self._check_bt_level()
         pending = self._session_entries.qsize() + (1 if self._session_busy else 0)
         self._set_status("session_listening", elapsed=f"{elapsed // 60}:{elapsed % 60:02d}", pending=pending)
         self.root.after(1000, self._tick_session)
+
+    def _check_bt_level(self):
+        """30 s into a session with the earphone: warn if its microphone
+        hears nothing useful — not connected as a headset (no microphone
+        in music mode), muted, or the wearer hasn't spoken yet."""
+        detector = self._session_detector
+        levels = detector.level_range_db() if detector else None
+        if levels is None:
+            self._log(t("bt_no_sound"))
+        elif levels[1] - levels[0] < SpeakerDetector.MIN_DYNAMIC_DB:
+            self._log(t("bt_too_quiet"))
 
     def _session_ended(self, reason):
         """On the main thread, once the microphone has been released."""
@@ -1623,6 +1698,9 @@ class App:
         self._log(t("session_stopped", elapsed=f"{elapsed // 60}:{elapsed % 60:02d}", entries=session.entries))
         if session.wav_path:
             self._log(t("session_backup_saved", path=session.wav_path))
+        if self._session_detector:
+            self._log(t("session_speakers_summary", ours=self._speaker_counts["our_side"],
+                        client=self._speaker_counts["client"]))
         if self._session_transcript:
             self._log(t("session_transcript_saved", path=self._session_transcript.path))
         if not self._session_busy and self._session_entries.qsize() <= 1:
@@ -1662,23 +1740,51 @@ class App:
         if transcriber is None:
             self._log(t("model_not_loaded"))
             return None
+        end = start + len(audio) / AUDIO_SAMPLE_RATE
         try:
-            text = transcriber.transcribe(audio, **self._hints()).strip()
+            segments = transcriber.transcribe_segments(audio, **self._hints())
         except Exception as e:
             self._log(t("transcription_error", error=str(e)))
             return None
-        if not text:
+        if not segments:
             return None
-        self.event_queue.put(("transcript", text))
-        preview, notes = self._preview_transcript(text)
-        if self._looks_like_hint_echo(text):
+        detector = self._session_detector
+        labelled = None
+        if detector is None:
+            text = "".join(seg_text for _a, _b, seg_text in segments).strip()
+            client_text = ""
+        else:
+            # The earphone's sound for this entry has normally arrived long
+            # before it's recognized; wait briefly if not.
+            deadline = time.monotonic() + 3.0
+            while detector.covered_until < end and time.monotonic() < deadline:
+                time.sleep(0.1)
+            labelled = label_segments(detector, segments, start)
+            text = "".join(seg_text for speaker, _a, _b, seg_text in labelled if speaker == OUR_SIDE).strip()
+            client_text = "".join(seg_text for speaker, _a, _b, seg_text in labelled if speaker != OUR_SIDE).strip()
+            for speaker, _a, _b, _text in labelled:
+                self._speaker_counts[speaker] = self._speaker_counts.get(speaker, 0) + 1
+        if not text and not client_text:
+            return None
+        for speaker, _a, _b, seg_text in (labelled or [(OUR_SIDE, 0, 0, text)]):
+            self.event_queue.put(("transcript", seg_text if detector is None else
+                                  t("speaker_line", speaker=t(f"speaker_{speaker}"), text=seg_text)))
+        preview, notes = self._preview_transcript(text) if text else ("", [])
+        if text and self._looks_like_hint_echo(text):
             notes.insert(0, t("hint_echo"))
-        self._log(t("session_heard", time=format_offset(start), text=text,
-                    preview=preview or t("preview_nothing")))
+        if text:
+            self._log(t("session_heard", time=format_offset(start), text=text,
+                        preview=preview or t("preview_nothing")))
+        if client_text:
+            self._log(t("session_heard_client", time=format_offset(start), text=client_text))
         for note in notes:
             self._log("      ⚠ " + note)
-        return {"start": start, "end": start + len(audio) / AUDIO_SAMPLE_RATE, "text": text,
-                "would_write": bool(preview)}
+        record = {"start": start, "end": end, "text": text, "would_write": bool(preview)}
+        if detector is not None:
+            record["client"] = client_text
+            record["segments"] = [{"speaker": speaker, "start": round(a, 2), "end": round(b, 2), "text": seg_text}
+                                  for speaker, a, b, seg_text in labelled]
+        return record
 
     def _preview_transcript(self, text):
         """What `text` would do if applied — e.g. "[製造番号=TR-90524]

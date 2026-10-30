@@ -950,8 +950,8 @@ def test_session():
         return out
 
     class FakeMicrophone:
-        def __init__(self, samplerate, channels, dtype, blocksize, callback):
-            self.callback = callback
+        def __init__(self, samplerate, channels, dtype, blocksize, callback, device=None):
+            self.callback, self.device = callback, device
         def start(self):
             def play():
                 for f in frames([(0.5, 0), (1.5, 1), (1.5, 0), (1.0, 1), (1.5, 0), (1.5, 1), (1.5, 0)]):
@@ -968,9 +968,11 @@ def test_session():
     heard = ["製造番号はTR-90524です。巻線抵抗は100です", "えーと", "絶縁抵抗は200です。次の行へ"]
 
     class FakeTranscriber:
-        texts = iter(heard)
-        def transcribe(self, audio, vocabulary_hint=None, style_hint=None):
-            return next(self.texts)
+        def __init__(self, texts):
+            self.texts = iter(texts)
+        def transcribe_segments(self, audio, vocabulary_hint=None, style_hint=None):
+            # One sentence covering the whole entry.
+            return [(0.0, len(audio) / 16000, next(self.texts))]
 
     class FakeButton:
         def __init__(self): self.options = {}
@@ -983,7 +985,8 @@ def test_session():
     s = Session()
     app = s.app
     try:
-        app.transcriber = FakeTranscriber()
+        app.transcriber = FakeTranscriber(heard)
+        app.main_mic, app.bt_mic = "", ""
         app.session, app._session_entries, app._session_busy = None, None, False
         app._session_records, app._session_transcript, app._session_wav = [], None, None
         app.session_minutes, app.session_beeps = 30, False
@@ -1039,6 +1042,56 @@ def test_session():
         check("stopping: button back to Start, still nothing in the sheet",
               (app.btn_session.options.get("text"), app.btn_session.options.get("state"), s.rows()),
               ("session_start", "normal", {}))
+
+        # The same session with the Bluetooth earphone our side's inspector
+        # wears (LR-system's speaker detection): it hears its wearer loudly
+        # during the 1st and 3rd entries, only faintly during the 2nd —
+        # the client speaking.
+        rng = np.random.default_rng(1)
+
+        class FakeEarphone(FakeMicrophone):
+            def start(self):
+                def play():
+                    sound = np.concatenate([rng.normal(0, level, int(sec * 16000)).astype(np.float32)
+                                            for sec, level in [(0.5, 0.002), (1.5, 0.2), (4.0, 0.004),
+                                                               (1.5, 0.2), (1.5, 0.002)]])
+                    for i in range(0, len(sound) - 511, 512):
+                        self.callback(sound[i:i + 512].reshape(-1, 1), 512, None, None)
+                threading.Thread(target=play, daemon=True).start()
+
+        class TestSessionWithEarphone(TestSession):
+            def __init__(self, **kwargs):
+                kwargs["bt_input_stream"] = FakeEarphone
+                super().__init__(**kwargs)
+
+        main.ListeningSession = TestSessionWithEarphone
+        real_resolve = main.resolve_input_device
+        main.resolve_input_device = lambda name: 7 if name == "ヘッドセット (BT)" else None
+        try:
+            reviews.clear()
+            spoken = ["製造番号はTR-90524です。巻線抵抗は100です", "規格内ですね", "絶縁抵抗は200です。次の行へ"]
+            app.transcriber = FakeTranscriber(spoken)
+            app.bt_mic = "ヘッドセット (BT)"
+            s.logs.clear()
+            app._toggle_session()
+            pump(3.0, until=lambda: len(app._session_records) == 3)
+            check("with the earphone: our side's words are what can fill the sheet, the client's are kept apart",
+                  [(r["text"], r.get("client")) for r in app._session_records],
+                  [(spoken[0], ""), ("", spoken[1]), (spoken[2], "")])
+            check("...the client's words are logged as the client's, not previewed",
+                  (s.logs.count("session_heard"), s.logs.count("session_heard_client")), (2, 1))
+            check("...and the earphone's own recording is kept next to the session's",
+                  os.path.exists(os.path.splitext(app.session.wav_path)[0] + "_bt.wav"), True)
+            transcript_path = app._session_transcript.path
+            app._toggle_session()
+            pump(3.0, until=lambda: bool(reviews))
+            saved, _wav = session_review.load_transcript(transcript_path)
+            check("the transcript keeps both speakers, sentence by sentence",
+                  [[seg["speaker"] for seg in r["segments"]] for r in saved],
+                  [["our_side"], ["client"], ["our_side"]])
+            check("a session with an earphone writes nothing to the sheet either", s.rows(), {})
+        finally:
+            main.resolve_input_device = real_resolve
     finally:
         main.ListeningSession, main.ReviewWindow = real_session_class, real_review_class
         s.close()
@@ -1051,7 +1104,7 @@ def test_module_self_checks():
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
     for module in ["number_parser.py", "identifier_parser.py", "text_parser.py", "audio_segmenter.py",
                    "expected_values.py", "keyword_matcher.py", "compute_device.py",
-                   "session_recorder.py", "session_review.py"]:
+                   "session_recorder.py", "session_review.py", "speaker_detector.py"]:
         proc = subprocess.run(
             [sys.executable, os.path.join(PROJECT_DIR, module)],
             cwd=PROJECT_DIR, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
