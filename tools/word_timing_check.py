@@ -9,7 +9,8 @@ stretch the live one had (「絶縁抵抗は2100…」 and the client's 「1000�
 オーム以上…」). This transcribes each entry of a session recording twice —
 without and with word times, everything else the same as the app (the
 model and settings in app_settings.json, the hints of the sample sheet)
-— and shows where the two differ.
+— and shows where the two differ, and what the app's second look at
+speech Whisper left out (Transcriber.fill_skipped_speech) adds.
 
 Run it from the app's folder with the app closed:
 
@@ -98,22 +99,29 @@ def main_():
     hints = sample_sheet_app()._hints()
     print(f"Model: {model_size} on {tr.device};  {len(entries)} entries\n")
 
-    differ = 0
+    vocabulary, style = hints["vocabulary_hint"], hints["style_hint"]
+    differ = refilled = 0
     for start, clip in entries:
-        plain = "".join(s[2] for s in tr.transcribe_segments(clip, **hints))
-        timed = tr.transcribe_segments(clip, word_timestamps=True, **hints)
-        timed_text = "".join(s[2] for s in timed)
         length = len(clip) / 16000
+        once = tr._transcribe_once(clip, 16000, vocabulary, style, False)
+        plain = "".join(s[2] for s in once)
+        timed = tr._transcribe_once(clip, 16000, vocabulary, style, True)
+        timed_text = "".join(s[2] for s in timed)
+        final = tr.transcribe_segments(clip, word_timestamps=True, **hints)
+        final_text = "".join(s[2] for s in final)
         mark = "SAME" if plain == timed_text else "DIFFERENT"
         differ += plain != timed_text
         print(f"[{int(start) // 60}:{int(start) % 60:02d}, {length:.1f} s] {mark}")
         print(f"  without word times: {plain}")
+        print(f"  Whisper's pieces:   {', '.join(f'{s[0]:.1f}-{s[1]:.1f}' for s in once)} s")
         if plain != timed_text:
             print(f"  with word times:    {timed_text}")
-            print(f"  (with word times, Whisper's pieces start at: "
-                  f"{', '.join(f'{s[0]:.1f}' for s in timed)} s)")
+        if final_text != timed_text:
+            refilled += 1
+            print(f"  + skipped speech transcribed again: {final_text}")
         print()
-    print(f"{differ} of {len(entries)} entries differ.")
+    print(f"{differ} of {len(entries)} entries differ with word times; "
+          f"{refilled} had skipped speech filled in.")
 
 
 if __name__ == "__main__":

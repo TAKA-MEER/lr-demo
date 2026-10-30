@@ -185,7 +185,69 @@ class Transcriber:
         word_timestamps, [(start, end, text, [(start, end, word)])] — times
         in seconds from the start of the audio (used to tell who said each
         one — speaker_detector.py).
+
+        Stretches of speech Whisper left out are transcribed again on their
+        own (fill_skipped_speech): in the two-person test it skipped the
+        first 8.7 s of a 29 s entry — two people's sentences — with or
+        without word times, while the live session with another hint had
+        them.
         """
+        segments = self._transcribe_once(audio_float32, sample_rate, vocabulary_hint, style_hint,
+                                         word_timestamps)
+        return self.fill_skipped_speech(audio_float32, segments, sample_rate, vocabulary_hint, style_hint,
+                                        word_timestamps)
+
+    # A stretch counts as skipped when Whisper wrote nothing for at least
+    # this long while there was speech in most of it.
+    SKIP_MIN_SECONDS = 2.5
+    SKIP_SPEECH_SHARE = 0.4
+    SKIP_SPEECH_DB = 6.0    # louder than the clip's quietest moments by this much = speech (the
+                            # wearer was only ~6-10 dB above them on the main microphone)
+
+    def fill_skipped_speech(self, audio, segments, sample_rate, vocabulary_hint, style_hint, word_timestamps):
+        """`segments` plus the text of any stretch of speech they don't
+        cover, transcribed on its own; in time order."""
+        if len(audio) < sample_rate * self.SKIP_MIN_SECONDS:
+            return segments
+        frame = int(sample_rate * 0.05)
+        n = len(audio) // frame
+        x = np.asarray(audio[: n * frame], dtype=np.float32).reshape(n, frame)
+        level = 10 * np.log10((x ** 2).mean(axis=1) + 1e-10)
+        speech = level > np.percentile(level, 5) + self.SKIP_SPEECH_DB
+
+        covered_until, gaps = 0.0, []
+        for seg in sorted(segments, key=lambda s: s[0]):
+            if seg[0] - covered_until >= self.SKIP_MIN_SECONDS:
+                gaps.append((covered_until, seg[0]))
+            covered_until = max(covered_until, seg[1])
+        length = len(audio) / sample_rate
+        if length - covered_until >= self.SKIP_MIN_SECONDS:
+            gaps.append((covered_until, length))
+
+        known = "".join(s[2] for s in segments)
+        known_flat = "".join(ch for ch in known if ch.isalnum())
+        added = []
+        for a, b in gaps:
+            frames = speech[int(a / 0.05): int(b / 0.05)]
+            if not len(frames) or frames.mean() < self.SKIP_SPEECH_SHARE:
+                continue
+            start = max(0.0, a - 0.2)
+            clip = audio[int(start * sample_rate): int(min(length, b + 0.2) * sample_rate)]
+            try:
+                again = self._transcribe_once(clip, sample_rate, vocabulary_hint, style_hint, word_timestamps)
+            except Exception:
+                continue
+            for seg in again:
+                flat = "".join(ch for ch in seg[2] if ch.isalnum())
+                if len(flat) < 2 or flat in known_flat:   # already there (Whisper's times were just off)
+                    continue
+                moved = (seg[0] + start, seg[1] + start, seg[2])
+                if len(seg) > 3:
+                    moved += ([(ws + start, we + start, w) for ws, we, w in seg[3]],)
+                added.append(moved)
+        return sorted(list(segments) + added, key=lambda s: s[0]) if added else segments
+
+    def _transcribe_once(self, audio_float32, sample_rate, vocabulary_hint, style_hint, word_timestamps):
         if self.fill_silence:
             audio_float32 = fill_digital_silence(audio_float32, sample_rate)
         if self.clean_audio_enabled:

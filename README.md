@@ -419,7 +419,10 @@ What happens:
    seconds at a time, and one long stretch made it skip whole sentences
    at the joins.
 3. Each entry is transcribed and applied through the **exact same
-   pipeline** as a live push-to-talk press — same keyword matching, same
+   pipeline** as a live push-to-talk press (and anywhere in an entry
+   that Whisper wrote nothing for 2.5 s or more while someone was
+   speaking — it skipped a whole stretch in the two-person test — that
+   part is transcribed again on its own) — same keyword matching, same
    number/text/ID parsing, same noise cleanup and vocabulary priming.
 4. Voice commands work mid-recording too — say **「次の行へ」** between
    entries to move to a new row, just like clicking "New Row" live.
@@ -886,7 +889,7 @@ site, as transcribed by six Whisper model sizes, mistakes included —
 through the app's actual parsing and row logic against a temporary
 workbook, and checks what ends up in each cell. It also runs every
 module's built-in checks. It needs no microphone, speech model or
-window and takes a few seconds; the last line reads "109 of 109 checks
+window and takes a few seconds; the last line reads "111 of 111 checks
 passed" (the count grows as checks are added) when all is well. A
 `[FAIL]` line shows what was expected and what happened instead.
 
@@ -1322,7 +1325,9 @@ BTイヤホンを使って録音したセッションの後、**「議事録を�
    長い部分をそのまま渡すと、つなぎ目で文がまるごと抜け落ちることがありました。
 3. 各項目は、リアルタイムのプッシュ・トゥ・トークと **まったく同じパイプライン**
    で文字起こしされ適用されます — 同じキーワード照合、同じ数値/テキスト/IDの
-   解析、同じノイズ除去と語彙プライミングです。
+   解析、同じノイズ除去と語彙プライミングです。項目の中で、誰かが話しているのに
+   Whisperが2.5秒以上何も書かなかった部分があれば（2人のテストで1か所まるごと
+   抜けました）、その部分だけをもう一度文字起こしします。
 4. 録音の途中でも音声コマンドが使えます — 項目の間に **「次の行へ」** と言えば、
    ライブで「新しい行」をクリックするのと同じように新しい行に移動します。
 5. これは無人で実行されるため、一致する行が見つからないID列の検索は、項目ごとに
@@ -1768,7 +1773,7 @@ venv\Scripts\python tests\field_test.py
 行の処理に通し、一時的なワークブックの各セルに何が入るかを確認します。あわせて
 各モジュールに組み込まれたチェックも実行します。マイク、音声認識モデル、
 ウィンドウは不要で、数秒で終わります。すべて正常なら最後の行に
-「109 of 109 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
+「111 of 111 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
 値と実際に書き込まれた値が表示されます。
 
 音声認識そのもの、ノイズ除去、録音の分割、GUI は対象外です。これらは実際の

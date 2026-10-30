@@ -1129,6 +1129,37 @@ def test_session():
         s.close()
 
 
+# ------------------------------- speech Whisper skipped is transcribed again
+
+def test_skipped_speech():
+    print("--- a stretch of speech Whisper skipped ---")
+    import numpy as np
+    tr = real_transcriber.Transcriber.__new__(real_transcriber.Transcriber)
+    rng = np.random.default_rng(3)
+    # 20 s: speech 0-8 s, a pause, speech 10-20 s (two-person test: Whisper
+    # wrote nothing for the first 8.7 s of a 29 s entry).
+    audio = np.concatenate([rng.normal(0, 0.1, 8 * 16000), rng.normal(0, 0.001, 2 * 16000),
+                            rng.normal(0, 0.1, 10 * 16000)]).astype(np.float32)
+    calls = []
+
+    def once(clip, sample_rate, vocabulary_hint, style_hint, word_timestamps):
+        calls.append(round(len(clip) / 16000, 1))
+        if len(clip) > 15 * 16000:   # the whole entry: only the second half written
+            return [(10.0, 19.8, "極性は減極性です。")]
+        return [(0.1, 7.9, "絶縁抵抗は2100メガオームです。"), (8.0, 8.3, "極性は減極性です。")]
+
+    tr._transcribe_once = once
+    got = tr.transcribe_segments(audio)
+    check("speech left out by Whisper is transcribed on its own and put back in order "
+          "(text already there is not repeated)",
+          ([round(a, 1) for a, _b, _t in got], [t for _a, _b, t in got]),
+          ([0.1, 10.0], ["絶縁抵抗は2100メガオームです。", "極性は減極性です。"]))
+    calls.clear()
+    tr._transcribe_once = lambda clip, *a: [(0.0, 7.9, "前半です。"), (10.1, 19.9, "後半です。")]
+    check("a pause with nothing said (2 s of quiet) is not transcribed again",
+          (len(tr.transcribe_segments(audio)), calls), (2, []))
+
+
 # --------------------------------------------- minutes (議事録) via Ollama
 
 def test_minutes():
@@ -1278,6 +1309,7 @@ if __name__ == "__main__":
     test_model_switch_failure()
     test_window_size()
     test_session()
+    test_skipped_speech()
     test_minutes()
     test_module_self_checks()
     failed = _results.count(False)
