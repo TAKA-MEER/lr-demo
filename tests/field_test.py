@@ -1165,7 +1165,9 @@ def test_minutes():
                 answer = {"trial_name": "油入変圧器 立会試験", "date": "2026年10月30日", "location": "試験場",
                           "attendees": {"client": ["山田 隆"], "our_side": ["田中 誠"]},
                           "discussions": [{"topic": "絶縁抵抗試験", "client_request": "1000MΩ以上か確認",
-                                           "our_response": "2100MΩで規格内", "status": "合意済み"}],
+                                           "our_response": "2100MΩで規格内", "status": "合意済み"},
+                                          {"topic": "極性試験", "client_request": "",
+                                           "our_response": "減極性です", "status": "合意済み"}],
                           "action_items": [{"content": "再検査の結果を送付", "owner": "our_side", "deadline": "後日"}]}
             else:
                 answer = {"discussions": [{"topic": "絶縁抵抗試験", "client_request": "1000MΩ以上か確認",
@@ -1231,6 +1233,8 @@ def test_minutes():
                 ["絶縁抵抗(MΩ)", "2100"], ["判定", "合格"]]))
         check("minutes: the AI is told to leave plain readings out of the discussions",
               all("試験結果」の表として別に記載" in c["prompt"] for c in prompts), True)
+        check("minutes: a reading it listed anyway (nothing from the client, 合意済み) is left out",
+              ("極性試験" in text, "minutes_readings_dropped" in s.logs), (False, True))
 
         s.logs.clear()
         main.load_app_settings = lambda: {"minutes": {"url": "http://127.0.0.1:9"}}

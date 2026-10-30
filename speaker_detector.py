@@ -170,11 +170,13 @@ class SpeakerDetector:
         return float(np.percentile(recent, 20)), float(np.percentile(recent, 98))
 
 
-# A change of speaker shorter than this inside a sentence is taken as
-# noise in the timing, not a real change (Whisper's word times are good
-# to a tenth of a second or so).
-MIN_TURN_SECONDS = 0.6
-MIN_TURN_WORDS = 3
+# Where a speaker may change: at the end of a sentence (Whisper's 。？！),
+# or at a pause between words at least this long. Word by word, the
+# timing is too rough: in the re-processed two-person test, single words
+# landed on the wrong side of a turn (「損失は｜1516度…判定｜は要再検査…」,
+# 「再検｜査が必要です」).
+SENTENCE_ENDS = ("。", "？", "！", "?", "!")
+TURN_PAUSE_SECONDS = 0.4
 
 
 def label_segments(detector, segments, offset):
@@ -183,68 +185,61 @@ def label_segments(detector, segments, offset):
     (start, end, text) or (start, end, text, words) in seconds from the
     start of the entry, which begins `offset` seconds into the session;
     words are (start, end, word) when Whisper gave word times. With word
-    times, a sentence holding both speakers (Whisper put the client's
-    remark into the wearer's sentence in the two-person test) is cut where
-    the speaker changes. Consecutive parts of the same speaker are
-    joined. Returns [(speaker, start, end, text, share)] with session
-    times; share is how much of that part's speech was the wearer's (0-1,
-    None without earphone sound) — how clear the call was.
+    times, a Whisper segment holding both speakers (Whisper put the
+    client's remark into the wearer's sentence in the first two-person
+    test) is cut into sentences, and each sentence gets its own speaker.
+    Consecutive parts of the same speaker are joined. Returns
+    [(speaker, start, end, text, share)] with session times; share is how
+    much of that part's speech was the wearer's (0-1, None without
+    earphone sound) — how clear the call was.
     """
-    units = []
+    sentences = []   # (start, end, text)
     for segment in segments:
         start, end, text = segment[:3]
         words = segment[3] if len(segment) > 3 else None
-        if words:
-            units.extend((offset + ws, offset + max(we, ws + 0.05), w) for ws, we, w in words if w)
-        elif text.strip():
-            units.append((offset + start, offset + max(end, start + 0.1), text.strip()))
-    if not units:
+        if not words:
+            if text.strip():
+                sentences.append((offset + start, offset + max(end, start + 0.1), text.strip()))
+            continue
+        current = None
+        for ws, we, word in words:
+            if not word:
+                continue
+            ws, we = offset + ws, offset + max(we, ws + 0.05)
+            if current is not None and ws - current[1] >= TURN_PAUSE_SECONDS:
+                sentences.append(tuple(current))
+                current = None
+            if current is None:
+                current = [ws, we, word]
+            else:
+                current[1], current[2] = we, current[2] + word
+            if word.strip().endswith(SENTENCE_ENDS):
+                sentences.append(tuple(current))
+                current = None
+        if current is not None:
+            sentences.append(tuple(current))
+    sentences = [(a, b, t.strip()) for a, b, t in sentences if t.strip()]
+    if not sentences:
         return []
 
     speakers = []
-    for a, b, _text in units:
+    for a, b, _text in sentences:
         ratio = detector.active_ratio(a - 0.1, b + 0.1)
         speakers.append(None if ratio is None else
                         OUR_SIDE if ratio > detector.SEGMENT_ACTIVE_RATIO else CLIENT)
-    # Units nobody could be heard in take their neighbour's speaker.
+    # Sentences nobody could be heard in take their neighbour's speaker.
     for i in range(len(speakers)):
         if speakers[i] is None:
             speakers[i] = speakers[i - 1] if i else next((x for x in speakers if x), CLIENT)
 
-    def runs():
-        out, i = [], 0
-        while i < len(units):
-            j = i
-            while j + 1 < len(units) and speakers[j + 1] == speakers[i]:
-                j += 1
-            out.append((i, j))
-            i = j + 1
-        return out
-
-    # Very short turns are smoothed away: they join the longer neighbour.
-    changed = True
-    while changed:
-        changed = False
-        current = runs()
-        if len(current) < 2:
-            break
-        for k, (i, j) in enumerate(current):
-            duration = units[j][1] - units[i][0]
-            if duration < MIN_TURN_SECONDS and j - i + 1 < MIN_TURN_WORDS:
-                neighbours = [current[n] for n in (k - 1, k + 1) if 0 <= n < len(current)]
-                ni, nj = max(neighbours, key=lambda r: units[r[1]][1] - units[r[0]][0])
-                for x in range(i, j + 1):
-                    speakers[x] = speakers[ni]
-                changed = True
-                break
-
     groups = []
-    for i, j in runs():
-        a, b = units[i][0], units[j][1]
-        text = "".join(u[2] for u in units[i:j + 1]).strip()
-        if text:
-            groups.append((speakers[i], a, b, text, detector.active_ratio(a, b)))
-    return groups
+    for (a, b, text), speaker in zip(sentences, speakers):
+        if groups and groups[-1][0] == speaker:
+            sp, ga, _gb, gt = groups[-1]
+            groups[-1] = (sp, ga, b, gt + text)
+        else:
+            groups.append((speaker, a, b, text))
+    return [(speaker, a, b, text, detector.active_ratio(a, b)) for speaker, a, b, text in groups]
 
 
 if __name__ == "__main__":
@@ -293,10 +288,16 @@ if __name__ == "__main__":
     check("one Whisper sentence holding both speakers is cut where the speaker changes (word times)",
           [(sp, t) for sp, _a, _b, t, _s in label_segments(both, [(0.0, 9.5, "…", words)], 5.0)],
           [(OUR_SIDE, "巻線抵抗は0.452です。"), (CLIENT, "前回より低いですね。")])
-    blip = [(0.4 * k, 0.4 * k + 0.35, w) for k, w in enumerate("温度上昇は46度でした。")]
-    blip[3] = (10.2, 10.5, blip[3][2])   # one word mistimed into the client's turn
-    check("a single mistimed word does not split the sentence",
-          [sp for sp, *_rest in label_segments(both, [(0.0, 4.5, "…", blip)], 5.0)], [OUR_SIDE])
+    # 「再検｜査が必要です」: the last words of the wearer's sentence timed
+    # into the client's turn (no pause) — the sentence stays whole, and
+    # the wearer's; the client's own sentence after it stays the client's.
+    ours = "基準を超えているので再検査が必要です。"
+    tail = [(6.0 + 0.25 * k, 6.0 + 0.25 * k + 0.22, w) for k, w in enumerate(ours[:14])]
+    tail += [(9.6 + 0.3 * k, 9.6 + 0.3 * k + 0.28, w) for k, w in enumerate(ours[14:])]
+    theirs = [(12.0 + 0.3 * k, 12.0 + 0.3 * k + 0.28, w) for k, w in enumerate("わかりました。")]
+    check("a sentence is not cut where its last words were timed into the other speaker's turn",
+          [(sp, t) for sp, _a, _b, t, _s in label_segments(both, [(0.0, 15.0, "…", tail + theirs)], 0.0)],
+          [(OUR_SIDE, ours), (CLIENT, "わかりました。")])
     quiet = SpeakerDetector()
     quiet.add_audio(earphone([(10, 0.002)]), 0.0)
     check("an earphone that only ever hears quiet: everything is client", quiet.label(2, 8), CLIENT)

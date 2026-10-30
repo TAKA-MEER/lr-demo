@@ -1743,88 +1743,85 @@ class App:
             audio, start = item
             self._session_busy = True
             try:
-                record = self._record_session_entry(audio, start)
+                records = self._record_session_entry(audio, start)
             finally:
                 self._session_busy = False
-            if record is not None:
+            for record in records:
                 self._session_records.append(record)
                 if self._session_transcript:
                     try:
                         self._session_transcript.add(record)
                     except OSError as e:
                         self._log(t("session_backup_error", error=str(e)))
-            self._beep(record is not None and record["would_write"])
+            self._beep(any(r["would_write"] for r in records))
         self.event_queue.put(("session_review", None))
 
     def _record_session_entry(self, audio, start):
         """Recognizes one entry and logs it as heard, with the preview of
-        what it would write and any warnings. Returns the record for the
-        transcript and review, or None if nothing was recognized."""
+        what it would write and any warnings. Returns the records for the
+        transcript and review — one per entry, or with the Bluetooth
+        earphone one per speaker's turn, in order — or [] if nothing was
+        recognized."""
         transcriber = self.transcriber
         if transcriber is None:
             self._log(t("model_not_loaded"))
-            return None
+            return []
         end = start + len(audio) / AUDIO_SAMPLE_RATE
         try:
             segments = transcriber.transcribe_segments(
                 audio, word_timestamps=self._session_detector is not None, **self._hints())
         except Exception as e:
             self._log(t("transcription_error", error=str(e)))
-            return None
+            return []
         if not segments:
-            return None
+            return []
         detector = self._session_detector
-        labelled = None
         if detector is None:
-            text = "".join(seg_text for _a, _b, seg_text in segments).strip()
-            client_text = ""
-        else:
-            # The earphone's sound for this entry has normally arrived long
-            # before it's recognized; wait briefly if not.
-            deadline = time.monotonic() + 3.0
-            while detector.covered_until < end and time.monotonic() < deadline:
-                time.sleep(0.1)
-            labelled = label_segments(detector, segments, start)
-            text = "".join(g[3] for g in labelled if g[0] == OUR_SIDE).strip()
-            client_text = "".join(g[3] for g in labelled if g[0] != OUR_SIDE).strip()
-            for speaker, *_rest in labelled:
-                self._speaker_counts[speaker] = self._speaker_counts.get(speaker, 0) + 1
-        if not text and not client_text:
-            return None
+            text = "".join(seg[2] for seg in segments).strip()
+            if not text:
+                return []
+            self.event_queue.put(("transcript", text))
+            return [self._log_turn(text, start, end)]
 
-        def share_of(speaker):
-            """How much of their part the wearer was speaking, e.g. 「82%」
-            — the earphone's evidence, to see how clear each call was."""
-            shares = [g[4] for g in labelled if g[0] == speaker and g[4] is not None]
-            if not shares:
-                return "—"
-            return f"{round(100 * (min(shares) if speaker == OUR_SIDE else max(shares)))}%"
+        # The earphone's sound for this entry has normally arrived long
+        # before it's recognized; wait briefly if not.
+        deadline = time.monotonic() + 3.0
+        while detector.covered_until < end and time.monotonic() < deadline:
+            time.sleep(0.1)
+        records = []
+        # Each speaker's turn is a record of its own: our side's sentences
+        # either side of a client remark are separate utterances (joined,
+        # a remark ran on into the next sentence: 「…再測定が必要です。
+        # いえ、基準を超えているので…」 in the two-person test).
+        for speaker, a, b, turn_text, share in label_segments(detector, segments, start):
+            self._speaker_counts[speaker] = self._speaker_counts.get(speaker, 0) + 1
+            shown = "—" if share is None else f"{round(100 * share)}%"
+            self.event_queue.put(("transcript", t("speaker_line", speaker=t(f"speaker_{speaker}"),
+                                                  share=shown, text=turn_text)))
+            segment = {"speaker": speaker, "start": round(a, 2), "end": round(b, 2), "text": turn_text,
+                       "share": None if share is None else round(share, 2)}
+            if speaker == OUR_SIDE:
+                record = self._log_turn(turn_text, a, b, share=shown)
+                record["client"] = ""
+            else:
+                self._log(t("session_heard_client", time=format_offset(a), text=turn_text, share=shown))
+                record = {"start": a, "end": b, "text": "", "would_write": False, "client": turn_text}
+            record["segments"] = [segment]
+            records.append(record)
+        return records
 
-        for speaker, _a, _b, seg_text, share in (labelled or [(OUR_SIDE, 0, 0, text, None)]):
-            self.event_queue.put(("transcript", seg_text if detector is None else t(
-                "speaker_line", speaker=t(f"speaker_{speaker}"),
-                share="—" if share is None else f"{round(100 * share)}%", text=seg_text)))
-        preview, notes = self._preview_transcript(text) if text else ("", [])
-        if text and self._looks_like_hint_echo(text):
+    def _log_turn(self, text, start, end, share=None):
+        """Logs what our side said, with its preview and warnings; the record."""
+        preview, notes = self._preview_transcript(text)
+        if self._looks_like_hint_echo(text):
             notes.insert(0, t("hint_echo"))
-        if text:
-            line = t("session_heard", time=format_offset(start), text=text,
-                     preview=preview or t("preview_nothing"))
-            if detector is not None:
-                line = t("session_heard_ours", line=line, share=share_of(OUR_SIDE))
-            self._log(line)
-        if client_text:
-            self._log(t("session_heard_client", time=format_offset(start), text=client_text,
-                        share=share_of("client")))
+        line = t("session_heard", time=format_offset(start), text=text, preview=preview or t("preview_nothing"))
+        if share is not None:
+            line = t("session_heard_ours", line=line, share=share)
+        self._log(line)
         for note in notes:
             self._log("      ⚠ " + note)
-        record = {"start": start, "end": end, "text": text, "would_write": bool(preview)}
-        if detector is not None:
-            record["client"] = client_text
-            record["segments"] = [{"speaker": speaker, "start": round(a, 2), "end": round(b, 2), "text": seg_text,
-                                   "share": None if share is None else round(share, 2)}
-                                  for speaker, a, b, seg_text, share in labelled]
-        return record
+        return {"start": start, "end": end, "text": text, "would_write": bool(preview)}
 
     def _preview_transcript(self, text):
         """What `text` would do if applied — e.g. "[製造番号=TR-90524]
@@ -2035,6 +2032,15 @@ class App:
                                                      results_table=bool(results))
                 if results:
                     result["test_results"] = results
+                    # The AI didn't always follow the rule (9B model): items
+                    # with nothing from the client, already settled, are
+                    # readings — they are in the 試験結果 table already.
+                    kept = [d for d in result.get("discussions") or []
+                            if (d.get("client_request") or "").strip() or d.get("status") != "合意済み"]
+                    dropped = len(result.get("discussions") or []) - len(kept)
+                    if dropped:
+                        result["discussions"] = kept
+                        self._log(t("minutes_readings_dropped", count=dropped))
                 out_dir = os.path.dirname(os.path.abspath(self.excel.filepath)) if self.excel else \
                     os.path.dirname(os.path.dirname(os.path.abspath(path)))
                 stem = os.path.basename(path).replace(".transcript.jsonl", "")
@@ -2254,15 +2260,13 @@ class App:
             for number, (entry_audio, start) in enumerate(entries, 1):
                 self._set_status("importing_progress", current=number, total=len(entries))
                 feed_until(start + len(entry_audio) / AUDIO_SAMPLE_RATE + 1.0)
-                record = self._record_session_entry(entry_audio, start)
-                if record is None:
-                    continue
-                self._session_records.append(record)
-                if writer:
-                    try:
-                        writer.add(record)
-                    except OSError as e:
-                        self._log(t("session_backup_error", error=str(e)))
+                for record in self._record_session_entry(entry_audio, start):
+                    self._session_records.append(record)
+                    if writer:
+                        try:
+                            writer.add(record)
+                        except OSError as e:
+                            self._log(t("session_backup_error", error=str(e)))
         finally:
             self._session_detector = None
         self._log(t("session_speakers_summary", ours=self._speaker_counts["our_side"],
