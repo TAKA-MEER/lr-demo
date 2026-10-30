@@ -332,9 +332,13 @@ author's permission).
   so pauses and Whisper's loose sentence ends don't count against the
   wearer. In the two-person test this put our side at 62–97 % and the
   client at 0–17 %. A value near 30 % is a close call worth checking.
-- When Whisper puts both people's words into one sentence, the sentence
-  is cut where the speaker changes (Whisper's word times are used for
-  this, which makes recognition a little slower in such sessions).
+- When Whisper puts both people's words into one piece of text, it is
+  cut into sentences (at 。？！ or a pause in Whisper's word times) and
+  each sentence gets its own speaker — never in the middle of a sentence,
+  where word timing is too rough. Each speaker's turn is its own line in
+  the review window, so our side's sentences either side of a client
+  remark stay separate. (Word times make recognition a little slower in
+  such sessions.)
 - The earphone's timing is taken from when its sound arrives, not from
   its own sample count: Bluetooth delivered 0.3 % too little in the
   first test, which would have put it 11 s out of step after an hour.
@@ -384,7 +388,8 @@ When the sheet is open, the minutes start with a **試験結果** table: the
 values of the units whose serial number was said in the session, taken
 straight from the sheet — exact, not the AI's retelling. The AI is then
 told to cover only the exchanges with the client in 協議事項, not every
-value read aloud.
+value read aloud. Items the AI lists anyway with nothing from the
+client (already 合意済み) are left out, and the log says how many.
 
 Needs **Ollama for Windows** and its model — see Setup, step 4b. A
 session recorded without the earphone can still be used, but then it
@@ -881,7 +886,7 @@ site, as transcribed by six Whisper model sizes, mistakes included —
 through the app's actual parsing and row logic against a temporary
 workbook, and checks what ends up in each cell. It also runs every
 module's built-in checks. It needs no microphone, speech model or
-window and takes a few seconds; the last line reads "108 of 108 checks
+window and takes a few seconds; the last line reads "109 of 109 checks
 passed" (the count grows as checks are added) when all is well. A
 `[FAIL]` line shows what was expected and what happened instead.
 
@@ -1241,8 +1246,11 @@ LR-system（議事録システム）の話者判定です（`speaker_detector.py
   数えるため（メインのマイクで判断）、間や Whisper の文の終わりのずれが装着者に
   不利になりません。2人でのテストでは、自社側が62〜97%、相手方が0〜17%でした。
   30%に近い値は判定がきわどいので、確認してください。
-- Whisper が2人の言葉を1つの文にまとめた場合は、話者が変わる所で文を分けます
-  （Whisper の単語ごとの時刻を使うため、この場合は認識が少し遅くなります）。
+- Whisper が2人の言葉を1つにまとめた場合は、文ごと（。？！ または Whisper の単語の
+  時刻で間がある所）に分け、文ごとに話者を決めます。単語の時刻は粗いため、文の途中で
+  分けることはしません。話者が変わるごとに確認ウィンドウの別の行になるため、相手方の
+  発言をはさんだ自社側の文どうしがつながることはありません（単語の時刻を使うため、
+  この場合は認識が少し遅くなります）。
 - イヤホンの音声の時刻は、イヤホン自身のサンプル数ではなく、音声が届いた時刻
   から決めます。最初のテストでは Bluetooth の音声が0.3%少なく届いており、
   そのままでは1時間で11秒ずれるところでした。
@@ -1287,7 +1295,8 @@ BTイヤホンを使って録音したセッションの後、**「議事録を�
 シートを開いている場合、議事録の最初に **試験結果** の表が付きます。セッションで
 製造番号が読み上げられた台の値を、シートからそのまま載せます（AIが言い換えたもの
 ではなく、正確な値です）。そのうえで、協議事項には読み上げた値すべてではなく、
-相手方とのやり取りだけをまとめるようAIに指示します。
+相手方とのやり取りだけをまとめるようAIに指示します。それでもAIが挙げた、相手方の
+発言がない（合意済みの）項目は外し、その件数をログに表示します。
 
 **Windows 版の Ollama** とモデルが必要です（セットアップの手順4bを参照）。
 イヤホンなしで録音したセッションも使えますが、誰が話したかがわからないため
@@ -1759,7 +1768,7 @@ venv\Scripts\python tests\field_test.py
 行の処理に通し、一時的なワークブックの各セルに何が入るかを確認します。あわせて
 各モジュールに組み込まれたチェックも実行します。マイク、音声認識モデル、
 ウィンドウは不要で、数秒で終わります。すべて正常なら最後の行に
-「108 of 108 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
+「109 of 109 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
 値と実際に書き込まれた値が表示されます。
 
 音声認識そのもの、ノイズ除去、録音の分割、GUI は対象外です。これらは実際の
