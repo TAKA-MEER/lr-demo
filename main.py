@@ -24,6 +24,8 @@ import re
 import threading
 import time
 import unicodedata
+
+import numpy as np
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 import tkinter.font as tkfont
@@ -37,7 +39,7 @@ from keyword_matcher import (
     COMMAND_NEXT_ROW, COMMAND_UNDO,
 )
 from number_parser import parse_number
-from identifier_parser import parse_identifier, parse_date, parse_code, id_prefix, canonical_id, parse_code_prefix
+from identifier_parser import parse_identifier, parse_date, parse_code, id_prefix, canonical_id, parse_code_prefix, id_digits
 from text_parser import parse_text_value, trim_lead_in
 from expected_values import match_expected_value, match_expected_value_at_keyword
 from recorder import PushToTalkRecorder
@@ -52,7 +54,8 @@ except ImportError:
     SV_TTK_AVAILABLE = False
 from audio_file_loader import load_audio_file, SUPPORTED_EXTENSIONS
 from audio_segmenter import segment_recording
-from session_recorder import ListeningSession, list_input_devices, resolve_input_device
+from session_recorder import (ListeningSession, list_input_devices, resolve_input_device, bt_timing_path,
+                              bt_session_times, EntrySplitter, silero_speech_prob, FRAME as SESSION_FRAME)
 from speaker_detector import OUR_SIDE, SpeakerDetector, label_segments
 import minutes
 from minutes import OllamaClient, OllamaError
@@ -2020,8 +2023,18 @@ class App:
                 else:
                     self._set_status("minutes_stage2")
 
+            results = self._test_results_for(records)
+            if results:
+                self._log(t("minutes_results_rows", count=len(results["rows"]),
+                            ids=", ".join(str(r[results["columns"].index(results["id_column"])])
+                                          for r in results["rows"])))
+            else:
+                self._log(t("minutes_no_results"))
             try:
-                result, info = minutes.build_minutes(minutes.transcript_text(records), meta, cfg, client, progress)
+                result, info = minutes.build_minutes(minutes.transcript_text(records), meta, cfg, client, progress,
+                                                     results_table=bool(results))
+                if results:
+                    result["test_results"] = results
                 out_dir = os.path.dirname(os.path.abspath(self.excel.filepath)) if self.excel else \
                     os.path.dirname(os.path.dirname(os.path.abspath(path)))
                 stem = os.path.basename(path).replace(".transcript.jsonl", "")
@@ -2048,6 +2061,48 @@ class App:
             else:
                 self._set_status("idle")
             self._minutes_busy = False
+
+    def _test_results_for(self, records):
+        """
+        The measured values for the minutes' 試験結果 table, straight from
+        the open sheet: the rows of the units whose ID (serial number) was
+        said in the session — by our side, the one reading the values.
+        {"columns": [...], "rows": [[...], ...], "id_column": ...}, or None
+        (no sheet, no ID column, or none of its IDs in the transcript).
+        """
+        excel = self.excel
+        if not excel or not excel.key_columns:
+            return None
+        id_column = next((c for c in excel.key_columns if not excel.is_date_column(c)), excel.key_columns[0])
+        said = canonical_id(" ".join(r.get("text") or "" for r in records))
+        if not said:
+            return None
+        columns = sorted(excel.headers, key=excel.headers.get)
+        ws = excel.ws
+        rows = []
+        for r in range(2, excel._last_data_row() + 1):
+            value = ws.cell(row=r, column=excel.headers[id_column]).value
+            if value in (None, ""):
+                continue
+            flat = canonical_id(self._format_id(value))
+            digits = id_digits(value)
+            if (flat and flat in said) or (len(digits) >= 5 and digits in said):
+                rows.append([self._results_cell(ws.cell(row=r, column=excel.headers[c]).value) for c in columns])
+        if not rows:
+            return None
+        # Columns empty for every one of these units are left out.
+        keep = [i for i, c in enumerate(columns) if c == id_column or any(row[i] != "" for row in rows)]
+        return {"columns": [columns[i] for i in keep], "rows": [[row[i] for i in keep] for row in rows],
+                "id_column": id_column}
+
+    def _results_cell(self, value):
+        if value in (None, ""):
+            return ""
+        if isinstance(value, datetime.datetime):
+            value = value.date()
+        if isinstance(value, datetime.date):
+            return value.isoformat()
+        return self._format_id(value)
 
     def _minutes_done(self, out_path):
         if messagebox.askyesno(t("minutes_button"), t("minutes_open_now", path=os.path.basename(out_path))):
@@ -2115,7 +2170,106 @@ class App:
             messagebox.showerror(t("import_error_title"), t("import_unsupported_format", ext=ext))
             return
 
+        # A session's backup recording with the earphone's next to it: it
+        # can be processed again as a session — speakers told apart with the
+        # current method, a new transcript, the review window.
+        bt_path = os.path.splitext(path)[0] + "_bt.wav"
+        if ext == ".wav" and os.path.exists(bt_path) and self.session is None:
+            answer = messagebox.askyesnocancel(t("reprocess_title"), t("reprocess_body"))
+            if answer is None:
+                return
+            if answer:
+                threading.Thread(target=self._reprocess_session, args=(path, bt_path), daemon=True).start()
+                return
+
         threading.Thread(target=self._import_worker, args=(path,), daemon=True).start()
+
+    def _reprocess_session(self, path, bt_path):
+        """
+        A saved session recorded with the Bluetooth earphone, processed
+        again: cut into entries as during the session, recognized with word
+        times, each part labelled our side / client with the current speaker
+        detection. Writes a new transcript next to the old one
+        (…_reprocessed.transcript.jsonl; the old one is kept) and opens the
+        review window — nothing reaches the sheet until Apply.
+        """
+        self._set_status("importing_loading")
+        self._log(t("reprocess_started", path=os.path.basename(path)))
+        try:
+            audio = load_audio_file(path)
+            earphone = load_audio_file(bt_path)
+        except RuntimeError as e:
+            self._log(t("import_load_error", error=str(e)))
+            self._set_status("idle")
+            return
+        timing = None
+        try:
+            with open(bt_timing_path(bt_path), encoding="utf-8") as f:
+                timing = json.load(f)
+        except (OSError, ValueError):
+            pass
+
+        detector = SpeakerDetector()
+        if getattr(self, "speaker_share", None) is not None:
+            detector.SEGMENT_ACTIVE_RATIO = self.speaker_share
+        block = SESSION_FRAME
+        bt_offsets = list(range(0, len(earphone), block))
+        bt_starts = bt_session_times(np.array(bt_offsets), len(audio), timing)
+        fed = {"bt": 0, "main": 0}
+
+        def feed_until(seconds):
+            """Both recordings into the detector up to `seconds` — in order,
+            as during the session (it keeps only the last two minutes)."""
+            while fed["bt"] < len(bt_offsets) and bt_starts[fed["bt"]] < seconds:
+                i = bt_offsets[fed["bt"]]
+                detector.add_audio(earphone[i:i + block], float(bt_starts[fed["bt"]]))
+                fed["bt"] += 1
+            while fed["main"] < len(audio) and fed["main"] / AUDIO_SAMPLE_RATE < seconds:
+                detector.add_main_audio(audio[fed["main"]:fed["main"] + block], fed["main"] / AUDIO_SAMPLE_RATE)
+                fed["main"] += block
+
+        # Entries cut exactly as a live session cuts them.
+        splitter = EntrySplitter(silero_speech_prob())
+        entries = []
+        for i in range(0, len(audio) - block + 1, block):
+            entry = splitter.feed(audio[i:i + block])
+            if entry is not None:
+                entries.append((entry, splitter.last_start))
+        entry = splitter.flush()
+        if entry is not None:
+            entries.append((entry, splitter.last_start))
+
+        self.event_queue.put(("transcript_clear", None))
+        self._session_detector = detector
+        self._speaker_counts = {"our_side": 0, "client": 0}
+        self._session_records = []
+        self._session_wav = path
+        new_path = os.path.splitext(path)[0] + "_reprocessed.transcript.jsonl"
+        try:
+            writer = TranscriptWriter(new_path, path, self.excel.filepath if self.excel else None)
+        except OSError as e:
+            self._log(t("session_backup_error", error=str(e)))
+            writer = None
+        try:
+            for number, (entry_audio, start) in enumerate(entries, 1):
+                self._set_status("importing_progress", current=number, total=len(entries))
+                feed_until(start + len(entry_audio) / AUDIO_SAMPLE_RATE + 1.0)
+                record = self._record_session_entry(entry_audio, start)
+                if record is None:
+                    continue
+                self._session_records.append(record)
+                if writer:
+                    try:
+                        writer.add(record)
+                    except OSError as e:
+                        self._log(t("session_backup_error", error=str(e)))
+        finally:
+            self._session_detector = None
+        self._log(t("session_speakers_summary", ours=self._speaker_counts["our_side"],
+                    client=self._speaker_counts["client"]))
+        if writer:
+            self._log(t("reprocess_saved", path=new_path))
+        self.event_queue.put(("session_review", None))
 
     def _import_worker(self, path):
         self.event_queue.put(("transcript_clear", None))

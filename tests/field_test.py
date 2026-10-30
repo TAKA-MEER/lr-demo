@@ -1177,16 +1177,22 @@ def test_minutes():
     url = f"http://127.0.0.1:{server.server_port}"
 
     records = [
-        {"text": "絶縁抵抗は2100メガオームです。", "client": "",
-         "segments": [{"speaker": "our_side", "text": "絶縁抵抗は2100メガオームです。"}]},
+        {"text": "製造番号はTR-90601です。絶縁抵抗は2100メガオームです。", "client": "",
+         "segments": [{"speaker": "our_side", "text": "製造番号はTR-90601です。絶縁抵抗は2100メガオームです。"}]},
         {"text": "", "client": "絶縁抵抗は1000メガオーム以上あれば問題ありません。",
          "segments": [{"speaker": "client", "text": "絶縁抵抗は1000メガオーム以上あれば問題ありません。"}]},
     ]
     check("the transcript goes to the LLM one utterance per line, with its speaker",
           minutes.transcript_text(records),
-          "[our_side] 絶縁抵抗は2100メガオームです。\n[client] 絶縁抵抗は1000メガオーム以上あれば問題ありません。")
+          "[our_side] 製造番号はTR-90601です。絶縁抵抗は2100メガオームです。\n"
+          "[client] 絶縁抵抗は1000メガオーム以上あれば問題ありません。")
 
-    s = Session()
+    # The sheet holds this session's unit and an earlier one.
+    s = Session(existing_rows=[
+        {"製造番号": "TR-90525", "巻線抵抗(Ω)": 0.452, "判定": "合格"},
+        {"日付": datetime.datetime(2026, 10, 30), "製造番号": "TR-90601", "巻線抵抗(Ω)": 0.455,
+         "絶縁抵抗(MΩ)": 2100, "判定": "合格"},
+    ])
     app = s.app
     loads = []
     real_settings = main.load_app_settings
@@ -1214,6 +1220,17 @@ def test_minutes():
         check("minutes: the speech model was taken off the card and loaded again; the LLM unloaded after",
               (app.transcriber, loads, any(c.get("keep_alive") == 0 for c in calls)), (None, [True], True))
         check("minutes: logged where they were saved", "minutes_saved" in s.logs, True)
+        paragraphs = [p.text for p in docx.Document(out).paragraphs] if os.path.exists(out) else []
+        first_table = docx.Document(out).tables[1] if os.path.exists(out) else None
+        check("minutes: a 試験結果 table first, with the unit said in the session (not the earlier one), "
+              "values from the sheet",
+              ([p for p in paragraphs if "．" in p][:2],
+               [[c.text for c in row.cells] for row in first_table.rows] if first_table else None),
+              (["１．試験結果", "２．協議事項"],
+               [["項目", "TR-90601"], ["日付", "2026-10-30"], ["巻線抵抗(Ω)", "0.455"],
+                ["絶縁抵抗(MΩ)", "2100"], ["判定", "合格"]]))
+        check("minutes: the AI is told to leave plain readings out of the discussions",
+              all("試験結果」の表として別に記載" in c["prompt"] for c in prompts), True)
 
         s.logs.clear()
         main.load_app_settings = lambda: {"minutes": {"url": "http://127.0.0.1:9"}}

@@ -125,10 +125,29 @@ def fallback_minutes(meta, raw, summaries=None):
     }
 
 
-def build_minutes(full_text, meta, llm_cfg, ollama, progress=None):
+# Added for voice_excel_filler: when the measured values go into the
+# minutes as their own table (from the Excel sheet), readings with no
+# exchange with the client are left out of 協議事項 — in the first trial,
+# every value read aloud became a "topic" (極性試験, 耐電圧試験 … 合意済み).
+RESULTS_TABLE_RULE = """
+重要: 測定値・判定は、議事録に「試験結果」の表として別に記載される。
+自社が測定値や判定を読み上げただけで、相手方の質問・要望・指摘・確認などのやり取りがない項目は
+discussions に含めないこと。相手方とのやり取りがあった項目だけを discussions にする
+(その場合は、やり取りに出てきた測定値・規格値は省略せずに書くこと)。
+"""
+
+
+def _with_rule(prompt, rule, before):
+    """`rule` put into `prompt` just before the line starting with `before`."""
+    at = prompt.rfind("\n" + before)
+    return prompt if at == -1 else prompt[:at] + "\n" + rule.strip() + "\n" + prompt[at:]
+
+
+def build_minutes(full_text, meta, llm_cfg, ollama, progress=None, results_table=False):
     """(minutes JSON, processing info). `full_text` is the transcript, one
     line per utterance as "[our_side] …" / "[client] …". progress(stage,
-    done, total) is called as the work goes on."""
+    done, total) is called as the work goes on. results_table: the measured
+    values are listed separately (RESULTS_TABLE_RULE)."""
     cfg = dict(DEFAULT_CONFIG, **(llm_cfg or {}))
     model = cfg["model"]
     progress = progress or (lambda *args: None)
@@ -146,7 +165,10 @@ def build_minutes(full_text, meta, llm_cfg, ollama, progress=None):
     t0 = time.time()
     for i, chunk in enumerate(chunks):
         progress("stage1", i, len(chunks))
-        raw = call(build_stage1_prompt(chunk), STAGE1_SCHEMA, cfg["max_tokens"])
+        prompt = build_stage1_prompt(chunk)
+        if results_table:
+            prompt = _with_rule(prompt, RESULTS_TABLE_RULE, "会話:")
+        raw = call(prompt, STAGE1_SCHEMA, cfg["max_tokens"])
         parsed = _try_parse(raw)
         if parsed is None:
             info["stage1_parse_fail"] += 1
@@ -165,6 +187,8 @@ def build_minutes(full_text, meta, llm_cfg, ollama, progress=None):
 
     progress("stage2", 0, 1)
     stage2_prompt = build_stage2_prompt(stage2_inputs, meta)
+    if results_table:
+        stage2_prompt = _with_rule(stage2_prompt, RESULTS_TABLE_RULE, "メタ情報:")
     info["stage2_prompt_chars"] = len(stage2_prompt)
     t0 = time.time()
     minutes_json, raw = None, ""

@@ -1,5 +1,8 @@
 # From the LR-system witness-test minutes project (TAKA-MEER/lr-system,
-# postprocess/formatter.py at 7952d1c), used with its author's permission. Unchanged.
+# postprocess/formatter.py at 7952d1c), used with its author's permission.
+# Changed here: an optional 試験結果 section (the measured values, taken
+# straight from the Excel sheet) before 協議事項, and the sections numbered
+# accordingly.
 import logging
 from docx import Document
 from docx.shared import Pt, RGBColor, Cm
@@ -62,8 +65,17 @@ def generate_docx(minutes: dict, output_path: str):
 
     doc.add_paragraph()
 
+    numbers = iter("１２３４５６７８９")
+
+    # ---- 試験結果 (from the Excel sheet; voice_excel_filler) ----
+    results = minutes.get("test_results")
+    if results and results.get("rows"):
+        _add_section_heading(doc, f"{next(numbers)}．試験結果")
+        _add_results_table(doc, results)
+        doc.add_paragraph()
+
     # ---- 協議事項 ----
-    _add_section_heading(doc, "１．協議事項")
+    _add_section_heading(doc, f"{next(numbers)}．協議事項")
 
     discussions = minutes.get("discussions", [])
     if discussions:
@@ -93,7 +105,7 @@ def generate_docx(minutes: dict, output_path: str):
     doc.add_paragraph()
 
     # ---- アクションアイテム ----
-    _add_section_heading(doc, "２．アクションアイテム")
+    _add_section_heading(doc, f"{next(numbers)}．アクションアイテム")
 
     actions = minutes.get("action_items", [])
     if actions:
@@ -120,12 +132,12 @@ def generate_docx(minutes: dict, output_path: str):
     doc.add_paragraph()
 
     # ---- 備考 ----
-    _add_section_heading(doc, "３．備考")
+    _add_section_heading(doc, f"{next(numbers)}．備考")
     doc.add_paragraph(minutes.get("notes", ""))
     doc.add_paragraph()
 
     # ---- 承認欄 ----
-    _add_section_heading(doc, "４．承認")
+    _add_section_heading(doc, f"{next(numbers)}．承認")
     sig_table = doc.add_table(rows=2, cols=2)
     sig_table.style = "Table Grid"
     _set_col_width(sig_table, 0, Cm(8.0))
@@ -142,6 +154,38 @@ def generate_docx(minutes: dict, output_path: str):
 # ------------------------------------------------------------------
 # ヘルパー関数
 # ------------------------------------------------------------------
+
+def _add_results_table(doc: Document, results: dict):
+    """The measured values: one column per unit (its ID at the top), one
+    row per item — a sheet has many more items than a test has units.
+    With more than six units, one row per unit instead."""
+    columns, rows = results["columns"], results["rows"]
+    id_column = results.get("id_column")
+    id_index = columns.index(id_column) if id_column in columns else None
+    if len(rows) <= 6:
+        table = doc.add_table(rows=1, cols=len(rows) + 1)
+        table.style = "Table Grid"
+        _set_cell(table.rows[0].cells[0], "項目", bold=True, bg_color="D9E1F2", center=True)
+        for j, row in enumerate(rows, 1):
+            label = row[id_index] if id_index is not None else f"{j}台目"
+            _set_cell(table.rows[0].cells[j], str(label), bold=True, bg_color="D9E1F2", center=True)
+        for i, column in enumerate(columns):
+            if i == id_index:
+                continue
+            cells = table.add_row().cells
+            _set_cell(cells[0], column, bold=True)
+            for j, row in enumerate(rows, 1):
+                _set_cell(cells[j], str(row[i]))
+    else:
+        table = doc.add_table(rows=1, cols=len(columns))
+        table.style = "Table Grid"
+        for j, column in enumerate(columns):
+            _set_cell(table.rows[0].cells[j], column, bold=True, bg_color="D9E1F2", center=True)
+        for row in rows:
+            cells = table.add_row().cells
+            for j, value in enumerate(row):
+                _set_cell(cells[j], str(value))
+
 
 def _add_section_heading(doc: Document, text: str):
     para = doc.add_paragraph()

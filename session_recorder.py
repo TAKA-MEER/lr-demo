@@ -14,6 +14,7 @@ a finished file.
 """
 
 import collections
+import os
 import queue
 import threading
 import time
@@ -174,6 +175,34 @@ def silero_speech_prob():
     return prob
 
 
+def bt_timing_path(bt_wav_path):
+    """Where the earphone recording's timing is kept: <session>_bt.timing.json."""
+    return os.path.splitext(bt_wav_path)[0] + ".timing.json"
+
+
+def bt_session_times(bt_samples, main_samples, timing=None):
+    """
+    Session time (s) of each earphone sample index in `bt_samples` (a numpy
+    array of indices), for re-processing a saved session: from the saved
+    timing points if there are any, otherwise by stretching the earphone
+    recording to the main one's length (it delivered 0.3 % too little in
+    the first test; both start and stop within a moment of each other, so
+    this is right to a few tenths of a second — enough for sentences, and
+    only needed for sessions recorded before the timing was saved).
+    """
+    points = (timing or {}).get("points") or []
+    if len(points) >= 2:
+        xs = np.array([p[0] for p in points], dtype=np.float64)
+        ys = np.array([p[1] for p in points], dtype=np.float64)
+        rate = (ys[-1] - ys[0]) / max(xs[-1] - xs[0], 1)
+        times = np.interp(bt_samples, xs, ys)
+        beyond = bt_samples > xs[-1]
+        times[beyond] = ys[-1] + (bt_samples[beyond] - xs[-1]) * rate
+        return times
+    scale = (main_samples / bt_samples.max()) if len(bt_samples) and bt_samples.max() > 0 else 1.0
+    return bt_samples / SAMPLE_RATE * scale
+
+
 def list_input_devices():
     """Names of the PC's microphones (input devices of the default sound
     system, the one Windows' own settings use), for choosing one."""
@@ -245,6 +274,10 @@ class ListeningSession:
         self._bt_blocks = queue.Queue()
         self._bt_thread = None
         self._bt_wav = None
+        # (earphone samples so far, session time) about once a second — saved
+        # next to the earphone's WAV, so the session can be re-processed
+        # later with the same timing (its sample count alone drifts).
+        self.bt_timing = []
         # The session's clock is the main microphone's sample count. The
         # earphone runs on its own clock — and Bluetooth delivers a little
         # less (or more) than it should: 0.3 % less in the first test, so
@@ -347,6 +380,7 @@ class ListeningSession:
     def _run_bt(self):
         """Passes the earphone's sound on, with its time in the session."""
         received = 0      # earphone samples so far
+        last_end = 0.0    # session time where the latest block ends
         origin = None     # session time of the earphone's first sample
         correction = 0.0  # how far its own sample count has drifted from that
         try:
@@ -368,7 +402,10 @@ class ListeningSession:
                     else:
                         correction += self.BT_TIMING_FOLLOW * (arrived_start - (origin + by_count + correction))
                 start = (origin or 0.0) + by_count + correction
+                if not self.bt_timing or received - self.bt_timing[-1][0] >= SAMPLE_RATE:
+                    self.bt_timing.append((received, round(start, 4)))
                 received += len(block)
+                last_end = start + len(block) / SAMPLE_RATE
                 try:
                     self._on_bt_audio(block, start)
                 except Exception:
@@ -381,6 +418,13 @@ class ListeningSession:
                 pass
             if self._bt_wav:
                 self._bt_wav.close()
+                try:
+                    import json
+                    with open(bt_timing_path(self.bt_wav_path), "w", encoding="utf-8") as f:
+                        json.dump({"sample_rate": SAMPLE_RATE,
+                                   "points": self.bt_timing + [(received, round(last_end, 4))]}, f)
+                except OSError:
+                    pass
 
     def stop(self, wait=True):
         self._stop.set()
@@ -587,6 +631,13 @@ if __name__ == "__main__":
         with wave.open(bt_wav, "rb") as w:
             bt_seconds = round(w.getnframes() / w.getframerate(), 1)
         check("earphone: its own WAV holds all of it", bt_seconds, round(len(bt_got) * bt_block / SAMPLE_RATE, 1))
+        import json
+        with open(bt_timing_path(bt_wav), encoding="utf-8") as f:
+            timing = json.load(f)
+        again = bt_session_times(np.arange(len(bt_got)) * bt_block, main_blocks * FRAME, timing)
+        check("earphone: its timing is saved, so re-processing places it as the live session did",
+              max(abs(a - b) for a, b in zip(again, bt_got)) < 0.02, True)
+
 
         got, ended = [], []
         session = ListeningSession(lambda a, start: got.append(a), ended.append, max_seconds=3,

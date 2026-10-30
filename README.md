@@ -349,6 +349,15 @@ author's permission).
   hasn't spoken yet).
 - Push-to-talk and "Import Recording" don't use the earphone; they work
   as before.
+- **Re-processing a session.** "Import Recording..." on a session's
+  backup recording (`voice_sessions\….wav`, with its `…_bt.wav` next to
+  it) offers to process it again *as a session*: cut into entries,
+  recognized, speakers told apart with the current method, then the
+  review window. A new transcript is written
+  (`…_reprocessed.transcript.jsonl`; the old one is kept). Useful after
+  the speaker detection improves, or to make minutes from a corrected
+  transcript. Sessions keep the earphone's timing (`…_bt.timing.json`)
+  for this.
 
 ### Minutes of a witness test (議事録)
 
@@ -370,6 +379,12 @@ labelled transcript in two stages. Nothing leaves the PC.
    and loaded again afterwards, so sessions and push-to-talk wait.
 4. The minutes are saved next to the sheet as
    `議事録_<session>.docx`, and the app offers to open them.
+
+When the sheet is open, the minutes start with a **試験結果** table: the
+values of the units whose serial number was said in the session, taken
+straight from the sheet — exact, not the AI's retelling. The AI is then
+told to cover only the exchanges with the client in 協議事項, not every
+value read aloud.
 
 Needs **Ollama for Windows** and its model — see Setup, step 4b. A
 session recorded without the earphone can still be used, but then it
@@ -866,7 +881,7 @@ site, as transcribed by six Whisper model sizes, mistakes included —
 through the app's actual parsing and row logic against a temporary
 workbook, and checks what ends up in each cell. It also runs every
 module's built-in checks. It needs no microphone, speech model or
-window and takes a few seconds; the last line reads "106 of 106 checks
+window and takes a few seconds; the last line reads "108 of 108 checks
 passed" (the count grows as checks are added) when all is well. A
 `[FAIL]` line shows what was expected and what happened instead.
 
@@ -878,7 +893,10 @@ splitter or the GUI — those still need a real recording.
 - `start.bat` — double-click to start the app (after Setup)
 - `requirements.txt` — the Python packages Setup installs
 - `samples/` — a ready-made transformer inspection sheet with its
-  settings, and a practice script with the expected result
+  settings; practice scripts with their expected results: one reader
+  (`practice_script`), two speakers (`speaker_test_script`), and a whole
+  witness test with discussion for sheet, speakers and minutes at once
+  (`witness_test_script`)
 - `tests/field_test.py` — regression check built from real field-test
   transcripts (see "Checking that nothing broke")
 - `main.py` — GUI app, entry point
@@ -1238,6 +1256,13 @@ LR-system（議事録システム）の話者判定です（`speaker_detector.py
   または装着者がまだ話していない）。
 - プッシュ・トゥ・トークと「録音を読み込み」はイヤホンを使いません。これまで
   どおり動作します。
+- **セッションの再処理。** セッションのバックアップ録音（隣に `…_bt.wav` がある
+  `voice_sessions\….wav`）を「録音を読み込み...」で選ぶと、*セッションとして*
+  もう一度処理するかを尋ねます：発話に区切り、認識し、現在の方法で話者を聞き分けて、
+  確認ウィンドウを開きます。新しい書き起こし（`…_reprocessed.transcript.jsonl`）を
+  作成し、元の書き起こしは残します。話者判定が改良されたときや、修正した書き起こしで
+  議事録を作り直したいときに使います。このために、セッションはイヤホンの時刻情報
+  （`…_bt.timing.json`）も保存します。
 
 ### 立会試験の議事録
 
@@ -1258,6 +1283,11 @@ BTイヤホンを使って録音したセッションの後、**「議事録を�
    セッションとプッシュ・トゥ・トークは使えません。
 4. 議事録はシートの隣に `議事録_<セッション名>.docx` として保存され、開くか
    どうかを尋ねられます。
+
+シートを開いている場合、議事録の最初に **試験結果** の表が付きます。セッションで
+製造番号が読み上げられた台の値を、シートからそのまま載せます（AIが言い換えたもの
+ではなく、正確な値です）。そのうえで、協議事項には読み上げた値すべてではなく、
+相手方とのやり取りだけをまとめるようAIに指示します。
 
 **Windows 版の Ollama** とモデルが必要です（セットアップの手順4bを参照）。
 イヤホンなしで録音したセッションも使えますが、誰が話したかがわからないため
@@ -1729,7 +1759,7 @@ venv\Scripts\python tests\field_test.py
 行の処理に通し、一時的なワークブックの各セルに何が入るかを確認します。あわせて
 各モジュールに組み込まれたチェックも実行します。マイク、音声認識モデル、
 ウィンドウは不要で、数秒で終わります。すべて正常なら最後の行に
-「106 of 106 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
+「108 of 108 checks passed」（チェックを追加すると数は増えます）と表示されます。`[FAIL]` の行には、期待した
 値と実際に書き込まれた値が表示されます。
 
 音声認識そのもの、ノイズ除去、録音の分割、GUI は対象外です。これらは実際の
@@ -1739,7 +1769,7 @@ venv\Scripts\python tests\field_test.py
 
 - `start.bat` — ダブルクリックでアプリを起動（セットアップ後）
 - `requirements.txt` — セットアップでインストールする Python パッケージ
-- `samples/` — 設定済みの変圧器検査シートと、読み上げ練習用の原稿・正解表
+- `samples/` — 設定済みの変圧器検査シートと、読み上げ用の台本・正解表：1人用（`practice_script`）、2人用の話者判定（`speaker_test_script`）、協議を含む立会試験の通し（`witness_test_script`。シート・話者・議事録をまとめて確認）
 - `tests/field_test.py` — 実際の現場テストの書き起こしから作成した回帰チェック
   （「変更後の動作確認」を参照）
 - `main.py` — GUIアプリ、エントリーポイント
