@@ -49,6 +49,7 @@ from platform_support import PUSH_TO_TALK
 from transcriber import Transcriber
 from compute_device import GPU_LIBS_MISSING, GPU_NONE, gpu_install_command, nvidia_gpu_count
 import presets
+import model_download
 
 try:
     import sv_ttk
@@ -419,6 +420,9 @@ class App:
         status_frame.pack(fill="x")
         self.status_label = ttk.Label(status_frame, font=self.font(self.ui_family, 13, "bold"))
         self.status_label.pack(side="left")
+        # Shown only while a speech model is being downloaded (first use).
+        self.download_bar = ttk.Progressbar(status_frame, mode="determinate", maximum=100,
+                                            length=int(220 * self.geom_scale))
         self.hotkey_label = ttk.Label(status_frame, foreground="#777777")
         self.hotkey_label.pack(side="left", padx=(6, 0))
 
@@ -554,18 +558,55 @@ class App:
                 cpu_threads=self.cpu_threads,
                 noise_reduction=self.noise_reduction,
                 fill_silence=self.fill_silence,
+                on_download_progress=self._make_download_reporter(requested["model_size"]),
             )
             self._loaded_speech_settings = requested
             self._set_status("idle")
             self._log(t("model_loaded"))
             self._log_model_device()
         except Exception as e:
+            if getattr(self, "_download_bar_shown", False):   # a download broke off
+                self._download_bar_shown = False
+                self.event_queue.put(("download", None))
             self._set_status("idle")
             self._log(self._describe_load_error(e, requested["model_size"]))
             self._keep_previous_model(requested)
         finally:
             if use_gpu:
                 self._mark_gpu_starting(False)
+
+    def _make_download_reporter(self, model_size):
+        """A progress callback for a first-time model download (background
+        thread): status line with how much is done, the progress bar, and
+        a log line when it starts and when it ends."""
+        state = {"started": False, "last_pct": -1}
+
+        def report(done, total):
+            if state["last_pct"] >= 100:
+                return   # finished already (the last report can repeat it)
+            if not state["started"]:
+                state["started"] = True
+                self._log(t("model_download_start", name=model_size,
+                            size=model_download.format_size(total) if total else "?"))
+            if total:
+                pct = min(100, int(done * 100 / total))
+                self._set_status("model_downloading", name=model_size, pct=pct,
+                                 done=model_download.format_size(done),
+                                 total=model_download.format_size(total))
+                self._download_bar_shown = True
+                self.event_queue.put(("download", pct))
+            else:
+                self._set_status("model_downloading_unknown", name=model_size,
+                                 done=model_download.format_size(done))
+            if total and done >= total and state["last_pct"] < 100:
+                state["last_pct"] = 100
+                self._download_bar_shown = False
+                self.event_queue.put(("download", None))
+                self._log(t("model_download_done", name=model_size))
+                self._set_status("model_loading")
+            elif total:
+                state["last_pct"] = min(100, int(done * 100 / total))
+        return report
 
     # Signs that a model failed to load because it couldn't be downloaded
     # (first use with no internet, or the download cut off part-way).
@@ -2713,12 +2754,21 @@ class App:
                         "minutes_stage1": "#0067c0",
                         "minutes_stage2": "#0067c0",
                         "model_loading": "#9a6a00",
+                        "model_downloading": "#9a6a00",
                         "idle": "#107c10",
                     }
                     self.status_label.config(
                         text=status_text,
                         foreground=colors.get(status_key, "#333333"),
                     )
+                elif kind == "download":
+                    # payload: percent (0-100), or None when the download is over
+                    if payload is None:
+                        self.download_bar.pack_forget()
+                    else:
+                        if not self.download_bar.winfo_ismapped():
+                            self.download_bar.pack(side="left", padx=(10, 0), before=self.hotkey_label)
+                        self.download_bar.config(value=payload)
                 elif kind == "log":
                     self.log_text.config(state="normal")
                     self.log_text.insert("end", payload + "\n")

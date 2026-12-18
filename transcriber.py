@@ -3,14 +3,24 @@ transcriber.py
 
 Wraps faster-whisper for fully offline speech-to-text. The model is
 downloaded once (needs internet the very first time) and cached locally
-under %USERPROFILE%\\.cache\\huggingface — after that, no internet needed.
+under %USERPROFILE%\\.cache\\huggingface (~/.cache/huggingface on Linux)
+— after that, no internet needed. The first download's progress is
+reported through on_download_progress (model_download.py).
 
 Uses a multilingual model (not the .en-only ones) since it needs to
 understand Japanese.
 """
 
+import os
+
+# Before faster-whisper loads huggingface_hub, which reads this once: use
+# the plain download, which writes each file as it arrives, so its progress
+# can be shown (see model_download.py). Set HF_HUB_DISABLE_XET=0 to undo.
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
 import numpy as np
 from faster_whisper import WhisperModel
+import model_download
 from audio_preprocess import clean_audio, fill_digital_silence
 from compute_device import (
     default_cpu_threads, resolve_model_name, gpu_status, GPU_OK,
@@ -58,6 +68,7 @@ class Transcriber:
         self, model_size="medium", language="ja",
         clean_audio_enabled=True, vad_enabled=True,
         use_gpu=False, cpu_threads=None, noise_reduction=False, fill_silence=False,
+        on_download_progress=None,
     ):
         """
         model_size: "tiny", "base", "small", "medium", "large-v3",
@@ -99,6 +110,9 @@ class Transcriber:
                   it's optional — worth trying OFF if you suspect VAD is
                   misclassifying noisy speech as silence and trimming
                   real words at a noisy site.
+        on_download_progress: called as on_download_progress(done_bytes,
+                  total_bytes) while the model is downloaded on first use
+                  (total_bytes None if unknown); None = download silently.
         """
         self.language = language
         self.clean_audio_enabled = clean_audio_enabled
@@ -109,6 +123,10 @@ class Transcriber:
         self.fill_silence = fill_silence
 
         model_name = resolve_model_name(model_size)
+        # First use of this model: download it here, reporting progress
+        # with on_download_progress(done_bytes, total_bytes or None).
+        if on_download_progress is not None and not model_download.is_downloaded(model_name):
+            model_download.download(model_name, on_download_progress)
         self.model = None
         self.device = "cpu"       # what the model actually ended up on
         self.cpu_threads = None   # set when it's on the CPU
