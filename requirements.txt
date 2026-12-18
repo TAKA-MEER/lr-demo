@@ -1,10 +1,23 @@
 faster-whisper==1.0.3
 sounddevice==0.4.6
 numpy==1.26.4
-keyboard==0.13.5
+# Push-to-talk hotkey: Windows only (on Linux the app uses the hands-free session).
+keyboard==0.13.5; sys_platform == "win32"
 openpyxl==3.1.2
 pykakasi==2.2.1
 scipy==1.13.1
 noisereduce==3.0.3
 sv-ttk==2.6.0
 python-docx==1.1.2
+# pykakasi (the phonetic matching of misheard words) needs pkg_resources,
+# which setuptools 81 and later no longer include. Without it the app still
+# runs, but silently matches keywords and expected values exactly only.
+setuptools==80.9.0
+# faster-whisper's own dependencies, pinned to the versions it is tested with:
+# newer huggingface_hub no longer installs requests, which faster-whisper 1.0.3 imports.
+huggingface_hub==1.24.0
+requests==2.34.2
+ctranslate2==4.8.1
+tokenizers==0.23.1
+onnxruntime==1.27.0
+av==12.3.0

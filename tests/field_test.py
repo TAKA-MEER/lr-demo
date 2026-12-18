@@ -1271,7 +1271,7 @@ def test_minutes():
         main.load_app_settings = lambda: {"minutes": {"url": "http://127.0.0.1:9"}}
         app._minutes_worker(transcript, records, meta)
         check("Ollama not running: says so, and the speech model is not touched",
-              ("minutes_ollama_not_running" in s.logs, loads), (True, [True]))
+              (any(k in s.logs for k in ("minutes_ollama_not_running", "minutes_ollama_not_running_linux")), loads), (True, [True]))
     finally:
         main.load_app_settings = real_settings
         server.shutdown()

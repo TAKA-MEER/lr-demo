@@ -1,8 +1,9 @@
 """
 main.py - Voice-to-Excel offline filler
 
-Hold a hotkey, speak a column keyword followed by a number, release.
-The value gets written into the current row of your Excel file.
+Hold a hotkey (Windows), or start a hands-free session (Windows and
+Linux), and speak a column keyword followed by a number. The value gets
+written into the current row of your Excel file.
 
 Say "next row" to advance, "undo" to clear the last value you set.
 
@@ -43,6 +44,8 @@ from identifier_parser import parse_identifier, parse_date, parse_code, id_prefi
 from text_parser import parse_text_value, trim_lead_in
 from expected_values import match_expected_value, match_expected_value_at_keyword
 from recorder import PushToTalkRecorder
+import platform_support
+from platform_support import PUSH_TO_TALK
 from transcriber import Transcriber
 from compute_device import GPU_LIBS_MISSING, GPU_NONE, gpu_install_command, nvidia_gpu_count
 import presets
@@ -67,7 +70,7 @@ DEFAULT_HOTKEY = "`"
 DEFAULT_MODEL_SIZE = "medium"
 DEFAULT_LANGUAGE = "ja"  # speech-recognition language (separate from GUI language)
 AUDIO_SAMPLE_RATE = 16000  # what the recorder and the file loader both produce
-JP_FONT = ("Yu Gothic UI", 11)
+JP_FONT = ("Yu Gothic UI", 11)   # family replaced by the first installed (platform_support)
 
 # Extra font enlargement applied on top of any DPI scaling. Bump this if the
 # GUI text still looks too small (or lower it if it's too big).
@@ -194,7 +197,10 @@ class App:
         # Tk) times an explicit boost so text is comfortably readable even at
         # 100% display scaling. self.jp_font / self.font() derive from this.
         self.font_scale = FONT_SCALE
-        self.jp_font = (JP_FONT[0], max(1, round(JP_FONT[1] * self.font_scale)))
+        # Yu Gothic UI / Segoe UI on Windows; on Ubuntu, Noto Sans CJK JP.
+        self.jp_family = platform_support.pick_font(root, platform_support.JP_FONT_CANDIDATES)
+        self.ui_family = platform_support.pick_font(root, platform_support.UI_FONT_CANDIDATES)
+        self.jp_font = (self.jp_family, max(1, round(JP_FONT[1] * self.font_scale)))
         # Pixel geometry (window/dialog sizes) must grow with BOTH the DPI scale
         # and the font boost, otherwise the enlarged text overflows the windows.
         self.geom_scale = self.ui_scale * self.font_scale
@@ -284,6 +290,11 @@ class App:
         self._bump_ttk_fonts()
         self._build_ui()
         self._apply_ui_language()
+        import phonetics
+        if not phonetics.KAKASI_AVAILABLE:
+            # Without it, misheard keywords and values are matched exactly only.
+            self._log(t("kakasi_missing", error=phonetics.KAKASI_ERROR or "",
+                        command=f'"{sys.executable}" -m pip install -r requirements.txt'))
         self._set_initial_size(settings)
         self.root.after(100, self._poll_queue)
 
@@ -324,6 +335,13 @@ class App:
             save_app_settings(settings)
         except tk.TclError:
             pass
+
+    def _talk_hint(self):
+        """The hint next to the status: hold the hotkey to talk (Windows),
+        or use the session button (Linux, where there is no hotkey)."""
+        if PUSH_TO_TALK:
+            return t("hold_to_talk", key=self.hotkey)
+        return t("session_to_talk")
 
     def font(self, family, size, *rest):
         """Build a font tuple with `size` scaled by the global font boost."""
@@ -378,7 +396,8 @@ class App:
         self.btn_configure = ttk.Button(top, command=self._configure_keywords)
         self.btn_configure.pack(side="left", padx=(8, 0))
         self.btn_hotkey = ttk.Button(top, command=self._set_hotkey_dialog)
-        self.btn_hotkey.pack(side="left", padx=(8, 0))
+        if PUSH_TO_TALK:   # Windows only; on Linux the session is the way to speak
+            self.btn_hotkey.pack(side="left", padx=(8, 0))
         self.btn_speech = ttk.Button(top, command=self._open_speech_settings)
         self.btn_speech.pack(side="left", padx=(8, 0))
         self.btn_import = ttk.Button(top, command=self._import_recording)
@@ -398,7 +417,7 @@ class App:
 
         status_frame = ttk.Frame(self.root, padding=(16, 4))
         status_frame.pack(fill="x")
-        self.status_label = ttk.Label(status_frame, font=self.font("Segoe UI", 13, "bold"))
+        self.status_label = ttk.Label(status_frame, font=self.font(self.ui_family, 13, "bold"))
         self.status_label.pack(side="left")
         self.hotkey_label = ttk.Label(status_frame, foreground="#777777")
         self.hotkey_label.pack(side="left", padx=(6, 0))
@@ -431,7 +450,7 @@ class App:
 
         self.grid_frame = ttk.LabelFrame(self.root, padding=10)
         self.grid_frame.pack(fill="both", expand=True, padx=14, pady=(6, 4))
-        self.grid_hint_label = ttk.Label(self.grid_frame, foreground="#888888", font=self.font("Segoe UI", 9))
+        self.grid_hint_label = ttk.Label(self.grid_frame, foreground="#888888", font=self.font(self.ui_family, 9))
         self.grid_hint_label.pack(anchor="w", pady=(0, 6))
         style = ttk.Style()
         row_h = int(30 * self.ui_scale * self.font_scale)
@@ -471,7 +490,7 @@ class App:
         if not self.excel:
             self.file_label.config(text=t("no_file"))
         self.status_label.config(text=t(self.current_status_key, **self.current_status_kwargs))
-        self.hotkey_label.config(text=t("hold_to_talk", key=self.hotkey))
+        self.hotkey_label.config(text=self._talk_hint())
         self.transcript_frame.config(text=t("live_transcript"))
         self.log_frame.config(text=t("log"))
         self.grid_frame.config(text=t("spreadsheet"))
@@ -801,7 +820,7 @@ class App:
         self.alias_map = build_alias_map(self.aliases)
         self._voice_created_row = None
         self._pending_ids = []
-        self.hotkey_label.config(text=t("hold_to_talk", key=self.hotkey))
+        self.hotkey_label.config(text=self._talk_hint())
         self.file_label.config(text=os.path.basename(path))
 
         self._restart_recorder()
@@ -975,7 +994,7 @@ class App:
         )
         if new_key:
             self.hotkey = new_key.strip()
-            self.hotkey_label.config(text=t("hold_to_talk", key=self.hotkey))
+            self.hotkey_label.config(text=self._talk_hint())
             if self.excel:
                 save_config(
                     self.excel.filepath, self.aliases, self.hotkey,
@@ -987,6 +1006,8 @@ class App:
     # ---------------- recording ----------------
 
     def _restart_recorder(self):
+        if not PUSH_TO_TALK:
+            return   # no hotkey on Linux: hands-free session only
         if self.recorder:
             self.recorder.stop_listening()
         self.recorder = PushToTalkRecorder(
@@ -1993,7 +2014,8 @@ class App:
         freed = False
         try:
             if not client.is_ready():
-                self._log(t("minutes_ollama_not_running"))
+                self._log(t("minutes_ollama_not_running" if platform_support.IS_WINDOWS
+                            else "minutes_ollama_not_running_linux"))
                 return
             if not client.has_model(cfg["model"]):
                 self._log(t("minutes_model_missing", model=cfg["model"]))
@@ -2113,7 +2135,7 @@ class App:
     def _minutes_done(self, out_path):
         if messagebox.askyesno(t("minutes_button"), t("minutes_open_now", path=os.path.basename(out_path))):
             try:
-                os.startfile(out_path)   # Windows: opens it in Word
+                platform_support.open_with_default_app(out_path)   # Word / LibreOffice Writer
             except (AttributeError, OSError) as e:
                 self._log(t("minutes_open_failed", error=str(e)))
 
@@ -2143,16 +2165,11 @@ class App:
     def _beep(self, success):
         """A short high tone when an entry was written, a low one when
         nothing usable was heard — hands-free means not watching the
-        screen. Windows only; "session_beeps": false in app_settings.json
-        turns it off."""
+        screen. "session_beeps": false in app_settings.json turns it off."""
         if not self.session_beeps:
             return
-        try:
-            import winsound
-        except ImportError:
-            return
         frequency, duration = (1320, 90) if success else (440, 250)
-        threading.Thread(target=winsound.Beep, args=(frequency, duration), daemon=True).start()
+        platform_support.beep(frequency, duration)
 
     # ---------------- importing a pre-recorded session ----------------
 
@@ -2776,8 +2793,22 @@ def _enable_high_dpi():
         return 1.0
 
 
-def main():
+def _display_scale():
+    """The display scaling to draw the window at: Windows' own setting, or
+    on Linux the desktop's text scaling. "ui_scale" in app_settings.json
+    (e.g. 1.5) overrides it, for a screen where it comes out wrong."""
     scale = _enable_high_dpi()
+    if platform_support.IS_LINUX:
+        scale = platform_support.linux_display_scale()
+    try:
+        override = float(load_app_settings().get("ui_scale") or 0)
+    except (TypeError, ValueError):
+        override = 0
+    return override if override > 0 else scale
+
+
+def main():
+    scale = _display_scale()
     root = tk.Tk()
     if scale > 1.0:
         # Now that the process is DPI-aware, Tk needs to be told to draw

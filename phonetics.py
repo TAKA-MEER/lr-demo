@@ -12,12 +12,21 @@ pykakasi isn't installed, so callers degrade to exact-match-only rather
 than failing outright.
 """
 
+import warnings
+
+KAKASI_ERROR = None   # why pykakasi couldn't be loaded, if it couldn't
 try:
-    from pykakasi import kakasi
+    with warnings.catch_warnings():
+        # pykakasi 2.2.1 imports pkg_resources, which warns that it is deprecated.
+        warnings.simplefilter("ignore")
+        from pykakasi import kakasi
     _kks = kakasi()
     KAKASI_AVAILABLE = True
-except ImportError:
+except ImportError as e:
+    # Typically "No module named 'pkg_resources'": setuptools 81 or later
+    # is installed (requirements.txt pins an older one).
     KAKASI_AVAILABLE = False
+    KAKASI_ERROR = str(e)
 
 _reading_cache = {}
 

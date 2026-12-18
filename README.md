@@ -1,4 +1,4 @@
-# Voice → Excel Filler (offline, Windows, Japanese/English)
+# Voice → Excel Filler (offline, Windows & Ubuntu, Japanese/English)
 
 > **English** version first, **日本語** version below.
 > 英語版が上、[**日本語版はこちら**](#日本語) が下にあります。
@@ -10,7 +10,8 @@ calls, works with no internet after the one-time model download.
 
 **New to the app?** Follow [Setup](#setup-windows) step by step — it
 covers installing Python, the app, the speech model and the microphone,
-and ends with a practice run on a sample sheet.
+and ends with a practice run on a sample sheet. On Ubuntu, see
+[Setup (Ubuntu)](#setup-ubuntu) instead.
 
 ## How it works
 
@@ -623,6 +624,49 @@ again and copy it over the old folder — your `venv`, settings and sheets
 are kept), then run `venv\Scripts\pip install -r requirements.txt`
 again in case the packages changed.
 
+## Setup (Ubuntu)
+
+For running the app on the same Ubuntu PC as ROS 2 (Ubuntu 22.04 or
+24.04, desktop). Everything works as on Windows — sheets, keywords,
+importing recordings, the review window, the Bluetooth earphone and the
+minutes — **except push-to-talk**: on Ubuntu you speak through
+**"● Start session"** (see "Hands-free session"). A system-wide hotkey
+on Linux needs root and can't see key presses under Wayland, Ubuntu's
+default desktop, so the app doesn't offer one there.
+
+1. **Get the app** — `git clone` the repository, or copy the folder
+   (without `venv`; each PC builds its own).
+2. **Install** — in a terminal, in the app folder:
+   ```
+   bash setup_ubuntu.sh
+   ```
+   It installs the system packages it needs (asks for your password),
+   creates `venv/` and installs the Python packages. Ubuntu's own
+   Python (3.10 on 22.04, 3.12 on 24.04) is fine. Running it again is
+   safe — do so after updating the app.
+3. *Optional:* **NVIDIA GPU** — install the driver once
+   (`sudo ubuntu-drivers install`, then reboot; `nvidia-smi` should list
+   the card), then run `bash setup_ubuntu.sh --gpu` and tick
+   **"Use the NVIDIA graphics card (GPU)"** in Speech Settings.
+4. *Optional:* **minutes (Ollama)** —
+   `curl -fsSL https://ollama.com/install.sh | sh` (it then runs as a
+   service), then `ollama pull qwen3.5:9b`.
+5. **Start** — `bash start.sh` in the app folder. The first start
+   downloads the speech model, as on Windows (into
+   `~/.cache/huggingface`).
+6. **Microphones** — Speech Settings lists them by the names Ubuntu's
+   Settings → Sound shows. Pair the Bluetooth earphone in Settings →
+   Bluetooth first; it is listed even while connected for music, and is
+   switched to its headset (call) mode when a session starts — its sound
+   then drops to call quality, which is normal for a Bluetooth
+   microphone. Microphone names differ between Windows and Ubuntu, so
+   choose them again on each PC (`app_settings.json` belongs to the PC,
+   not the project).
+7. **Text too small or too big?** The window follows Ubuntu's text
+   scaling (Settings → Accessibility → Large Text, or the display
+   scale). To set it yourself, add for example `"ui_scale": 1.5` to
+   `app_settings.json` next to `main.py`.
+
 ## Using it
 
 1. Click **"Open Excel File..."** and pick your `.xlsx`. If it's a brand
@@ -899,6 +943,9 @@ splitter or the GUI — those still need a real recording.
 ## Files
 
 - `start.bat` — double-click to start the app (after Setup)
+- `setup_ubuntu.sh` / `start.sh` — install and start on Ubuntu (see Setup (Ubuntu))
+- `platform_support.py` — the few things done differently on Windows and Linux (fonts, scaling, opening files, beeps, whether push-to-talk exists)
+- `linux_audio.py` — microphones on Linux, through PipeWire/PulseAudio (`pactl`/`parec`), Bluetooth earphones included
 - `requirements.txt` — the Python packages Setup installs
 - `samples/` — a ready-made transformer inspection sheet with its
   settings; practice scripts with their expected results: one reader
@@ -954,7 +1001,7 @@ splitter or the GUI — those still need a real recording.
 
 <a name="日本語"></a>
 
-# 音声 → エクセル入力（オフライン、Windows、日本語／英語）
+# 音声 → エクセル入力（オフライン、Windows・Ubuntu、日本語／英語）
 
 ホットキーを押しながら、列のキーワードと数値を話して、キーを離すだけ。その値が
 Excelファイルの該当する列に入力されます。音声認識は
@@ -964,7 +1011,8 @@ Excelファイルの該当する列に入力されます。音声認識は
 
 **初めて使う方へ:** [セットアップ](#セットアップwindows) を順番に進めてください。
 Python・アプリ・音声モデル・マイクの準備から、サンプルのシートでの練習まで
-説明しています。
+説明しています。Ubuntu の場合は [セットアップ（Ubuntu）](#セットアップubuntu) を
+見てください。
 
 ## 仕組み
 
@@ -1524,6 +1572,46 @@ venv\Scripts\python main.py
 残ります）、パッケージが変わった場合に備えて
 `venv\Scripts\pip install -r requirements.txt` をもう一度実行してください。
 
+## セットアップ（Ubuntu）
+
+ROS 2 と同じ Ubuntu の PC（Ubuntu 22.04 または 24.04、デスクトップ版）で
+アプリを動かすための手順です。シート、キーワード、録音の読み込み、確認ウィンドウ、
+BTイヤホン、議事録は Windows と同じように使えます。**ただしプッシュ・トゥ・トーク
+はありません**。Ubuntu では **「● セッション開始」** で話してください
+（「ハンズフリーのセッション」を参照）。Linux でシステム全体のホットキーを使うには
+root 権限が必要で、Ubuntu 標準の Wayland ではキー入力を検出できないため、
+Ubuntu ではホットキーを表示しません。
+
+1. **アプリを入手する** — リポジトリを `git clone` するか、フォルダをコピー
+   します（`venv` は除く。PC ごとに作ります）。
+2. **インストールする** — アプリのフォルダでターミナルを開いて次を実行します：
+   ```
+   bash setup_ubuntu.sh
+   ```
+   必要なシステムパッケージ（パスワードを聞かれます）、`venv/`、Python の
+   パッケージをまとめてインストールします。Ubuntu 標準の Python
+   （22.04 は 3.10、24.04 は 3.12）で動きます。何度実行しても問題ありません。
+   アプリを更新したあとにも実行してください。
+3. *任意:* **NVIDIA の GPU** — ドライバーを一度インストールし
+   （`sudo ubuntu-drivers install` のあと再起動。`nvidia-smi` でカードが表示
+   されれば OK）、`bash setup_ubuntu.sh --gpu` を実行して、音声認識設定で
+   **「NVIDIA グラフィックカード（GPU）があれば使用する」** にチェックを入れます。
+4. *任意:* **議事録（Ollama）** —
+   `curl -fsSL https://ollama.com/install.sh | sh`（以後サービスとして常駐）、
+   続けて `ollama pull qwen3.5:9b`。
+5. **起動する** — アプリのフォルダで `bash start.sh`。初回は Windows と同じく
+   音声モデルをダウンロードします（保存先は `~/.cache/huggingface`）。
+6. **マイク** — 音声認識設定には、Ubuntu の「設定 → サウンド」と同じ名前で
+   表示されます。BTイヤホンは先に「設定 → Bluetooth」でペアリングしてください。
+   音楽用に接続中でも一覧に出て、セッション開始時にヘッドセット（通話）モードに
+   切り替わります。そのあいだ音質は通話品質に下がりますが、BT マイクでは
+   普通のことです。マイクの名前は Windows と Ubuntu で違うので、PC ごとに選び
+   直してください（`app_settings.json` はプロジェクトではなく PC ごとの設定です）。
+7. **文字が小さすぎる・大きすぎる場合** — ウィンドウは Ubuntu の文字の拡大率
+   （設定 → アクセシビリティ → 大きな文字、またはディスプレイの拡大率）に
+   合わせます。自分で決めるには、`main.py` の隣の `app_settings.json` に
+   例えば `"ui_scale": 1.5` を追加してください。
+
 ## 使い方
 
 1. **「エクセルファイルを開く...」** をクリックして `.xlsx` を選びます。まったく
@@ -1782,6 +1870,9 @@ venv\Scripts\python tests\field_test.py
 ## ファイル構成
 
 - `start.bat` — ダブルクリックでアプリを起動（セットアップ後）
+- `setup_ubuntu.sh` / `start.sh` — Ubuntu でのインストールと起動（「セットアップ（Ubuntu）」を参照）
+- `platform_support.py` — Windows と Linux で処理が違う部分（フォント、拡大率、ファイルを開く、ビープ音、プッシュ・トゥ・トークの有無）
+- `linux_audio.py` — Linux のマイク入力（PipeWire/PulseAudio の `pactl`/`parec` 経由、BTイヤホンを含む）
 - `requirements.txt` — セットアップでインストールする Python パッケージ
 - `samples/` — 設定済みの変圧器検査シートと、読み上げ用の台本・正解表：1人用（`practice_script`）、2人用の話者判定（`speaker_test_script`）、協議を含む立会試験の通し（`witness_test_script`。シート・話者・議事録をまとめて確認）
 - `tests/field_test.py` — 実際の現場テストの書き起こしから作成した回帰チェック

@@ -16,6 +16,7 @@ a finished file.
 import collections
 import os
 import queue
+import sys
 import threading
 import time
 import wave
@@ -203,9 +204,32 @@ def bt_session_times(bt_samples, main_samples, timing=None):
     return bt_samples / SAMPLE_RATE * scale
 
 
+def _use_linux_audio():
+    """On Linux, microphones go through the sound server (linux_audio.py)
+    when its tools are installed; otherwise through sounddevice."""
+    if not sys.platform.startswith("linux"):
+        return False
+    import linux_audio
+    return linux_audio.available()
+
+
+def default_input_stream():
+    """What records a microphone on this PC: sounddevice.InputStream, or
+    on Linux linux_audio.PulseInputStream (same arguments)."""
+    if _use_linux_audio():
+        import linux_audio
+        return linux_audio.PulseInputStream
+    import sounddevice as sd
+    return sd.InputStream
+
+
 def list_input_devices():
     """Names of the PC's microphones (input devices of the default sound
-    system, the one Windows' own settings use), for choosing one."""
+    system, the one Windows' own settings use; on Linux, the ones Ubuntu's
+    Sound settings show), for choosing one."""
+    if _use_linux_audio():
+        import linux_audio
+        return [desc for desc, _ in linux_audio.list_microphones()]
     import sounddevice as sd
     try:
         hostapi = sd.default.hostapi
@@ -221,9 +245,13 @@ def list_input_devices():
 
 def resolve_input_device(name):
     """The device number of the microphone called `name` (as listed by
-    list_input_devices), or None if it isn't connected now."""
+    list_input_devices), or None if it isn't connected now. On Linux, the
+    sound server's name for it (a string) instead of a number."""
     if not name:
         return None
+    if _use_linux_audio():
+        import linux_audio
+        return linux_audio.resolve_source(name)
     import sounddevice as sd
     try:
         hostapi = sd.default.hostapi
@@ -243,7 +271,8 @@ class ListeningSession:
     (or reaching max_seconds) ends it. on_stopped(reason) is called once
     at the end with "stopped" or "time_limit".
 
-    device: the microphone (device number; None = Windows' default).
+    device: the microphone (device number, or on Linux the sound server's
+    name for it; None = the system's default).
     on_audio: called with every block of the main microphone's sound and
     its start time (seconds into the session), as it is recorded.
     bt_device / on_bt_audio: a second microphone — the Bluetooth earphone
@@ -316,8 +345,7 @@ class ListeningSession:
             self._blocks.put(indata[:, 0].copy())
 
         if self._input_stream is None:
-            import sounddevice as sd
-            make_stream = sd.InputStream
+            make_stream = default_input_stream()
         else:
             make_stream = self._input_stream
         extra = {} if self._device is None else {"device": self._device}
@@ -356,8 +384,7 @@ class ListeningSession:
             self._bt_blocks.put((indata[:, 0].copy(), now))
 
         if self._bt_input_stream is None:
-            import sounddevice as sd
-            make_stream = sd.InputStream
+            make_stream = default_input_stream()
         else:
             make_stream = self._bt_input_stream
         extra = {} if self._bt_device is None else {"device": self._bt_device}

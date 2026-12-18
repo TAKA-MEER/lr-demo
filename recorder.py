@@ -4,12 +4,15 @@ recorder.py
 Push-to-talk microphone recording. Hold a hotkey to record, release to
 stop. Runs a background thread that watches the hotkey and calls back
 into the app with the recorded audio.
+
+Windows only (see platform_support.PUSH_TO_TALK): the `keyboard`
+library needs root on Linux and can't see keys under Wayland, so it is
+imported only when listening starts.
 """
 
 import threading
 import numpy as np
 import sounddevice as sd
-import keyboard
 
 SAMPLE_RATE = 16000
 
@@ -36,14 +39,18 @@ class PushToTalkRecorder:
         self._stream = None
         self._stop_event = threading.Event()
         self._thread = None
+        self._keyboard = None   # the keyboard module, once listening
 
     def start_listening(self):
         """Begin watching the hotkey in a background thread. Non-blocking."""
+        import keyboard
+        self._keyboard = keyboard
         keyboard.on_press_key(self.hotkey, self._handle_press, suppress=False)
         keyboard.on_release_key(self.hotkey, self._handle_release, suppress=False)
 
     def stop_listening(self):
-        keyboard.unhook_all()
+        if self._keyboard is not None:
+            self._keyboard.unhook_all()
         if self._recording:
             self._stop_recording()
 

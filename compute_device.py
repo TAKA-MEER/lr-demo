@@ -11,7 +11,9 @@ without changing what is recognized.
     but only if the card, its driver and two NVIDIA libraries (cuBLAS and
     cuDNN) are all present. On Windows a missing cuDNN library doesn't
     raise an error — it kills the whole program — so everything is
-    checked here BEFORE the GPU is touched.
+    checked here BEFORE the GPU is touched. On Linux the same libraries
+    (.so files) are used; pip puts them where Linux doesn't look either,
+    so they are loaded here by full path first.
   - Model names the installed faster-whisper doesn't know yet
     (large-v3-turbo), mapped to where they are published.
 
@@ -66,7 +68,10 @@ def resolve_model_name(name, known_models=None):
 # What the engine loads the moment it runs a model on the GPU. cuBLAS
 # comes from the nvidia-cublas-cu12 package, the cuDNN parts from
 # nvidia-cudnn-cu12 (version 9).
-GPU_LIBRARIES = ("cublas64_12.dll", "cudnn_ops64_9.dll", "cudnn_cnn64_9.dll")
+if os.name == "nt":
+    GPU_LIBRARIES = ("cublas64_12.dll", "cudnn_ops64_9.dll", "cudnn_cnn64_9.dll")
+else:
+    GPU_LIBRARIES = ("libcublas.so.12", "libcudnn_ops.so.9", "libcudnn_cnn.so.9")
 GPU_PACKAGES = 'nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"'
 
 
@@ -82,19 +87,20 @@ GPU_NONE = "gpu_none"                    # no NVIDIA card (or no driver)
 GPU_LIBS_MISSING = "gpu_libs_missing"    # card found, NVIDIA libraries not installed
 
 
-def nvidia_library_dirs(search_paths=None):
+def nvidia_library_dirs(search_paths=None, subdir=None):
     """
-    Folders where pip puts NVIDIA's DLLs:
-    <site-packages>/nvidia/<library>/bin. Windows doesn't look there on
-    its own.
+    Folders where pip puts NVIDIA's libraries:
+    <site-packages>/nvidia/<library>/bin on Windows, .../lib on Linux.
+    Neither looks there on its own.
     """
+    subdir = subdir or ("bin" if os.name == "nt" else "lib")
     found = []
     for base in (search_paths if search_paths is not None else sys.path):
         nvidia_dir = os.path.join(base, "nvidia") if base else ""
         if not nvidia_dir or not os.path.isdir(nvidia_dir):
             continue
         for name in sorted(os.listdir(nvidia_dir)):
-            bin_dir = os.path.join(nvidia_dir, name, "bin")
+            bin_dir = os.path.join(nvidia_dir, name, subdir)
             if os.path.isdir(bin_dir) and bin_dir not in found:
                 found.append(bin_dir)
     return found
@@ -102,7 +108,13 @@ def nvidia_library_dirs(search_paths=None):
 
 def _make_nvidia_libraries_findable():
     """Puts those folders on Windows' DLL search path (both mechanisms:
-    cuDNN loads its own parts by plain name, which goes through PATH)."""
+    cuDNN loads its own parts by plain name, which goes through PATH).
+    On Linux, loads the libraries there by full path instead: the search
+    path (LD_LIBRARY_PATH) is read only when a program starts, but a
+    library already loaded is found by its name afterwards."""
+    if os.name != "nt":
+        _preload_linux_libraries(nvidia_library_dirs())
+        return
     current = os.environ.get("PATH", "")
     for bin_dir in nvidia_library_dirs():
         if bin_dir not in current.split(os.pathsep):
@@ -114,10 +126,34 @@ def _make_nvidia_libraries_findable():
     os.environ["PATH"] = current
 
 
+def _preload_linux_libraries(lib_dirs):
+    """Loads every libcublas*/libcudnn* .so in `lib_dirs`, globally, a few
+    rounds over so ones that need another one load after it."""
+    import ctypes
+    pending = []
+    for lib_dir in lib_dirs:
+        for name in sorted(os.listdir(lib_dir)):
+            if name.startswith(("libcublas", "libcudnn")) and ".so" in name:
+                pending.append(os.path.join(lib_dir, name))
+    for _ in range(4):
+        failed = []
+        for path in pending:
+            try:
+                ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+            except OSError:
+                failed.append(path)
+        if not failed or len(failed) == len(pending):
+            break
+        pending = failed
+
+
 def _can_load(library):
     import ctypes
     try:
-        ctypes.WinDLL(library)
+        if os.name == "nt":
+            ctypes.WinDLL(library)
+        else:
+            ctypes.CDLL(library)
         return True
     except OSError:
         return False
@@ -144,8 +180,6 @@ def gpu_status():
     """
     if nvidia_gpu_count() < 1:
         return GPU_NONE, []
-    if os.name != "nt":
-        return GPU_OK, []
     _make_nvidia_libraries_findable()
     missing = [library for library in GPU_LIBRARIES if not _can_load(library)]
     if missing:
@@ -176,7 +210,7 @@ if __name__ == "__main__":
             os.makedirs(os.path.join(site, "nvidia", library, "bin"))
         os.makedirs(os.path.join(site, "nvidia", "no_bin_here"))
         check("NVIDIA DLL folders are found",
-              [os.path.relpath(p, site).replace(os.sep, "/") for p in nvidia_library_dirs([site, "", site])],
+              [os.path.relpath(p, site).replace(os.sep, "/") for p in nvidia_library_dirs([site, "", site], "bin")],
               ["nvidia/cublas/bin", "nvidia/cudnn/bin"])
     check("no nvidia folder, no DLL folders", nvidia_library_dirs([os.path.dirname(os.path.abspath(__file__))]), [])
 
