@@ -280,6 +280,9 @@ class App:
         self.alias_map = {}
         self.hotkey = DEFAULT_HOTKEY
         self.recorder = None
+        # While the review window applies entries: the values that couldn't
+        # be written (see _log_problem). None the rest of the time.
+        self._apply_problems = None
         self.transcriber = None
         self.event_queue = queue.Queue()
         self.current_status_key = "idle"
@@ -2407,6 +2410,15 @@ class App:
 
     # ---------------- applying parsed fields (main thread only) ----------------
 
+    def _log_problem(self, text):
+        """Logs a value that couldn't be written — and, while the review
+        window is applying entries (it sets self._apply_problems to a
+        list), keeps it for the summary it shows afterwards."""
+        self._log(text)
+        problems = getattr(self, "_apply_problems", None)
+        if problems is not None:
+            problems.append(text)
+
     def _apply_fields(self, fields, auto_confirm_new_row=False):
         key_fields = [(col, kind, val) for col, is_key, kind, val, raw in fields if is_key]
         normal_fields = [(col, val, raw) for col, is_key, kind, val, raw in fields if not is_key]
@@ -2431,12 +2443,12 @@ class App:
 
         for col, val, raw in normal_fields:
             if val is None:
-                self._log(t("couldnt_parse_number", column=col, text=raw.strip()))
+                self._log_problem(t("couldnt_parse_number", column=col, text=raw.strip()))
             else:
                 try:
                     self.excel.set_value(col, val)
                 except Exception as e:
-                    self._log(t("write_error", error=str(e)))
+                    self._log_problem(t("write_error", error=str(e)))
 
         # An entry cut mid-sentence (a live session cuts one that runs past
         # 30 s) can end in the middle of a remark: 「…超えているため、」.
@@ -2475,7 +2487,7 @@ class App:
                 try:
                     self.excel.set_value(col, val)
                 except Exception as e:
-                    self._log(t("write_error", error=str(e)))
+                    self._log_problem(t("write_error", error=str(e)))
 
         full = carried + criteria
         matched_by = describe(full)

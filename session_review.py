@@ -17,6 +17,7 @@ What happens to a hands-free session's speech after it has been heard:
 import datetime
 import json
 import os
+import time
 import wave
 
 from i18n import t
@@ -129,6 +130,12 @@ class ReviewWindow:
 
         ttk.Label(win, text=t("review_instructions"), padding=(12, 10, 12, 4), justify="left",
                   wraplength=int(820 * scale)).pack(anchor="w")
+        # What the last "Apply" did — shown once something has been applied,
+        # green if everything was written and saved, yellow if not.
+        self.result_bar = tk.Label(win, anchor="w", justify="left", padx=10, pady=6,
+                                   wraplength=int(820 * scale),
+                                   font=getattr(app, "jp_font", None) or "TkDefaultFont")
+        self.result_text = ""
 
         footer = ttk.Frame(win, padding=10)
         footer.pack(side="bottom", fill="x")
@@ -276,24 +283,64 @@ class ReviewWindow:
         """Writes the ticked entries, in the order they were spoken —
         through the same code as live input, so new rows are created and
         logged the same way. Applied entries are greyed out and can't be
-        applied twice."""
-        applied = 0
-        for index, item in enumerate(self.items):
-            if not item["checked"] or item["applied"]:
-                continue
-            for kind, payload in self.app._handle_transcript(self.text_of(index), log_transcript=False) or []:
-                if kind == "command":
-                    if payload == "next_row":
-                        self.app._next_row()
-                    elif payload == "undo":
-                        self.app._undo()
-                else:
-                    self.app._apply_fields(payload, auto_confirm_new_row=True)
-            item["applied"], item["checked"] = True, False
-            self._refresh(index)
-            applied += 1
+        applied twice. Afterwards, says what happened — in a popup and in
+        the bar at the top of this window — so it can be seen without
+        closing the window."""
+        applied, rows = 0, []
+        self.app._apply_problems = problems = []
+        try:
+            for index, item in enumerate(self.items):
+                if not item["checked"] or item["applied"]:
+                    continue
+                wrote = False
+                for kind, payload in self.app._handle_transcript(self.text_of(index), log_transcript=False) or []:
+                    if kind == "command":
+                        if payload == "next_row":
+                            self.app._next_row()
+                        elif payload == "undo":
+                            self.app._undo()
+                    else:
+                        self.app._apply_fields(payload, auto_confirm_new_row=True)
+                        wrote = True
+                excel = getattr(self.app, "excel", None)
+                if wrote and excel is not None and excel.current_row not in rows:
+                    rows.append(excel.current_row)
+                item["applied"], item["checked"] = True, False
+                self._refresh(index)
+                applied += 1
+        finally:
+            self.app._apply_problems = None
         self.app._log(t("review_applied", count=applied))
+        self._report(applied, rows, problems)
         return applied
+
+    @staticmethod
+    def summary(applied, rows, problems):
+        """(text, ok) describing one Apply: ok is False if nothing was
+        ticked or a value couldn't be written or saved."""
+        if applied == 0:
+            return t("review_apply_none"), False
+        where = t("review_apply_rows", rows="、".join(str(r) for r in sorted(rows))) if rows else ""
+        if not problems:
+            return t("review_apply_done", count=applied, rows=where), True
+        detail = "\n".join("・" + p for p in problems[:5])
+        if len(problems) > 5:
+            detail += "\n" + t("review_apply_more", count=len(problems) - 5)
+        return t("review_apply_problems", count=applied, rows=where, problems=len(problems), detail=detail), False
+
+    def _report(self, applied, rows, problems):
+        from tkinter import messagebox
+        text, ok = self.summary(applied, rows, problems)
+        stamp = time.strftime("%H:%M")
+        self.result_text = f"{text}  ({stamp})"
+        self.result_bar.config(text=self.result_text,
+                               background="#dff6dd" if ok else "#fff4ce",
+                               foreground="#0e5c0e" if ok else "#5c4400")
+        if not self.result_bar.winfo_ismapped():
+            # just under the instructions, above the list
+            self.result_bar.pack(fill="x", padx=12, pady=(2, 4), before=self.tree.master)
+        show = messagebox.showinfo if ok else messagebox.showwarning
+        show(t("review_title"), text, parent=self.win)
 
     def play_selected(self):
         index = self.selected_index()
